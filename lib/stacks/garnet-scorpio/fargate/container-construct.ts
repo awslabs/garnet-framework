@@ -1145,7 +1145,7 @@ export class GarnetScorpioFargate extends Construct {
             vpc: props.vpc,
             internetFacing: false,
             securityGroup: sg_alb,
-            loadBalancerName: `${garnet_nomenclature.garnet_load_balancer}-${deployment_params.architecture}`,
+            loadBalancerName: garnet_nomenclature.garnet_load_balancer_bluegreen,
             idleTimeout: Duration.seconds(60),
             dropInvalidHeaderFields: true,
             deletionProtection: false
@@ -1212,7 +1212,7 @@ export class GarnetScorpioFargate extends Construct {
         const all_in_one_service = new FargateService(this, 'FargateServiceScorpioBlueGreen', {
             cluster: fargate_cluster,
             taskDefinition: all_in_one_task_def,
-            serviceName: `${garnet_nomenclature.garnet_broker_allinone}-service`,
+            serviceName: garnet_nomenclature.garnet_broker_allinone_bluegreen_service,
             assignPublicIp: false,
             securityGroups: [sg_fargate],
             healthCheckGracePeriod: Duration.seconds(120),

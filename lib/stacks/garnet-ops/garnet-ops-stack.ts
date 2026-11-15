@@ -2,7 +2,7 @@ import { Aws, Duration, NestedStack, NestedStackProps } from "aws-cdk-lib";
 import { Dashboard,  Metric, Row, SingleValueWidget } from "aws-cdk-lib/aws-cloudwatch";
 import { Construct } from "constructs";
 import { garnet_bucket, garnet_nomenclature, scorpiobroker_sqs_object } from "../../../constants";
-import { deployment_params } from "../../../architecture";
+import { deployment_params, DEPLOYMENT_STRATEGY } from "../../../architecture";
 
 
 export interface GarnetOpsProps extends NestedStackProps{
@@ -417,7 +417,10 @@ export class GarnetOps extends NestedStack {
         } else {
             service_widget = [{
                 Name: `All In One`,
-                DiscoveryName: garnet_nomenclature.garnet_broker_allinone
+                DiscoveryName: garnet_nomenclature.garnet_broker_allinone,
+                ServiceName: deployment_params.deployment_strategy == DEPLOYMENT_STRATEGY.BlueGreen
+                    ? garnet_nomenclature.garnet_broker_allinone_bluegreen_service
+                    : undefined
             }]
         }
 
@@ -428,7 +431,7 @@ export class GarnetOps extends NestedStack {
                 set_service_widgets(garnet_dashboard, 
                                 service.Name, 
                                 garnet_nomenclature.garnet_broker_cluster, 
-                                `${service.DiscoveryName}-service`, 
+                                service.ServiceName ?? `${service.DiscoveryName}-service`, 
                                 service.DiscoveryName)
 
                                 

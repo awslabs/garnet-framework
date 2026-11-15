@@ -166,6 +166,38 @@ describe('broker deployment strategy', () => {
     })
   })
 
+  // Switching strategy on a running stack. CloudFormation creates every resource
+  // the new template adds before it deletes the ones the old template had, so an
+  // added resource cannot reuse a physical name the old template still holds.
+  // Rolling and blue/green both used `garnet-broker-alb-concentrated`, and a
+  // live switch failed with "already exists"
+  describe('switching strategy on an existing stack', () => {
+    const name_keys: Record<string, string> = {
+      'AWS::ElasticLoadBalancingV2::LoadBalancer': 'Name',
+      'AWS::ElasticLoadBalancingV2::TargetGroup': 'Name',
+      'AWS::ECS::Service': 'ServiceName',
+      'AWS::Logs::LogGroup': 'LogGroupName',
+      'AWS::IAM::Role': 'RoleName',
+      'AWS::EC2::SecurityGroup': 'GroupName'
+    }
+    const named = (resources: Record<string, any>, ids: string[]) => ids
+      .filter(id => name_keys[resources[id].Type] && resources[id].Properties?.[name_keys[resources[id].Type]])
+      .map(id => `${resources[id].Type} ${JSON.stringify(resources[id].Properties[name_keys[resources[id].Type]])}`)
+
+    it.each([
+      ['rolling', 'bluegreen'],
+      ['bluegreen', 'rolling']
+    ] as [Strategy, Strategy][])('%s to %s creates nothing under a name the old stack still holds', (from, to) => {
+      const old_resources = synth_broker('concentrated', from).toJSON().Resources
+      const new_resources = synth_broker('concentrated', to).toJSON().Resources
+      const created = Object.keys(new_resources).filter(id => !(id in old_resources))
+      expect(created.length).toBeGreaterThan(0)
+
+      const held = new Set(named(old_resources, Object.keys(old_resources)))
+      expect(named(new_resources, created).filter(n => held.has(n))).toEqual([])
+    })
+  })
+
   describe('blue/green (distributed) is rejected', () => {
     it('fails fast rather than synthesizing a rollout that cannot shift atomically', () => {
       expect(() => synth_broker('distributed', 'bluegreen'))

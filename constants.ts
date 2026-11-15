@@ -105,9 +105,14 @@ export const garnet_nomenclature = {
     garnet_broker_registrymanager: `garnet-broker-registry-manager`,
     garnet_broker_registrysubscriptionmanager: `garnet-broker-registry-subscription-manager`, 
     garnet_broker_allinone: `garnet-broker-all-in-one`, 
+    // Blue/green gets its own names. Physical names must be unique while both exist,
+    // and switching strategy creates the new load balancer and service before it
+    // deletes the old ones
+    garnet_broker_allinone_bluegreen_service: `garnet-broker-all-in-one-bluegreen-service`,
 
     // GARNET LOAD BALANCER 
     garnet_load_balancer: `garnet-broker-alb`, 
+    garnet_load_balancer_bluegreen: `garnet-broker-alb-bluegreen`,
 
     // SECRET 
     garnet_secret: `garnet/secret/brokerdb`,
