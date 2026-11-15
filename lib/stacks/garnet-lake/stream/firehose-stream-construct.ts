@@ -1,10 +1,10 @@
 import { Construct } from "constructs"
 import { Runtime, Function, Code, Architecture,LayerVersion } from "aws-cdk-lib/aws-lambda"
 import { Bucket } from "aws-cdk-lib/aws-s3"
-import { PolicyStatement, Role, ServicePrincipal } from "aws-cdk-lib/aws-iam"
+import { Effect, PolicyStatement, Role, ServicePrincipal } from "aws-cdk-lib/aws-iam"
 import { LogGroup, RetentionDays } from "aws-cdk-lib/aws-logs"
 import { CfnDeliveryStream } from "aws-cdk-lib/aws-kinesisfirehose"
-import { Duration, RemovalPolicy } from "aws-cdk-lib"
+import { Aws, Duration, RemovalPolicy } from "aws-cdk-lib"
 import { garnet_nomenclature } from "../../../../constants"
 
 export interface GarnetDataLakeStreamProps {
@@ -37,6 +37,18 @@ export class GarnetDataLakeStream extends Construct {
       assumedBy: new ServicePrincipal("firehose.amazonaws.com")
     })
     bucket.grantReadWrite(role_firehose)
+
+    // Cross-account S3 access needs an Allow on both sides, and an attacker who
+    // owns a bucket with the Garnet name controls the bucket-policy side. This
+    // explicit Deny keeps Firehose from writing to any bucket outside this account.
+    role_firehose.addToPolicy(new PolicyStatement({
+      effect: Effect.DENY,
+      actions: ["s3:*"],
+      resources: ["*"],
+      conditions: {
+        StringNotEquals: { "aws:ResourceAccount": Aws.ACCOUNT_ID }
+      }
+    }))
 
 // LAMBDA THAT TRANSFORMS IN FIREHOSE STREAM
     const lambda_transform_logs = new LogGroup(this, 'LambdaBucketHeadFunctionLogs', {

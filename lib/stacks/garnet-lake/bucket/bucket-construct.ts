@@ -1,4 +1,4 @@
-import { CustomResource, Duration, Names, RemovalPolicy } from "aws-cdk-lib";
+import { Aws, CustomResource, Duration, Names, RemovalPolicy } from "aws-cdk-lib";
 import { Runtime, Function, Code, Architecture } from "aws-cdk-lib/aws-lambda";
 import { Construct } from "constructs";
 import { Parameters } from "../../../../configuration";
@@ -19,6 +19,8 @@ export class GarnetBucket extends Construct {
         super(scope, id)
 
 
+      const garnet_bucket_arns = [`arn:aws:s3:::${garnet_bucket}`, `arn:aws:s3:::${garnet_bucket_athena}`]
+
       // CUSTOM RESOURCE WITH A LAMBDA THAT WILL CREATE GARNET BUCKET AND ATHENA RESULTS BUCKET IF NOT EXISTS
       const lambda_bucket_logs = new LogGroup(this, 'LambdaBucketCreateFunctionLogs', {
         retention: RetentionDays.ONE_MONTH,
@@ -37,7 +39,8 @@ export class GarnetBucket extends Construct {
             architecture: Architecture.ARM_64,
             environment: {
               BUCKET_NAME: garnet_bucket,
-              BUCKET_ATHENA_NAME: garnet_bucket_athena
+              BUCKET_ATHENA_NAME: garnet_bucket_athena,
+              ACCOUNT_ID: Aws.ACCOUNT_ID
             }
       })
 
@@ -52,7 +55,7 @@ export class GarnetBucket extends Construct {
             "s3:PutEncryptionConfiguration",
             "s3:PutBucketPublicAccessBlock"
             ],
-          resources: ["arn:aws:s3:::*"]
+          resources: garnet_bucket_arns
       }))
 
 
@@ -73,7 +76,8 @@ export class GarnetBucket extends Construct {
             architecture: Architecture.ARM_64,
             environment: {
               BUCKET_NAME: garnet_bucket,
-              BUCKET_ATHENA_NAME: garnet_bucket_athena
+              BUCKET_ATHENA_NAME: garnet_bucket_athena,
+              ACCOUNT_ID: Aws.ACCOUNT_ID
             }
       })
 
@@ -84,7 +88,7 @@ export class GarnetBucket extends Construct {
             "s3:HeadBucket",
             "s3:ListBucket"
             ],
-          resources: ["arn:aws:s3:::*"] 
+          resources: garnet_bucket_arns
       }))
 
       
@@ -106,7 +110,12 @@ export class GarnetBucket extends Construct {
     
      const bucket_resource = new CustomResource(this, 'CustomBucketProviderResource', {
           serviceToken: bucket_provider.serviceToken,
-          
+          properties: {
+            // Changing this value makes CloudFormation send an Update event, so
+            // existing deployments re-run the ownership check on upgrade
+            ownership_check: 'v1',
+            expected_bucket_owner: Aws.ACCOUNT_ID
+          }
       })
 
     this.bucket_name = bucket_resource.getAtt('bucket_name').toString()

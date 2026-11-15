@@ -43,6 +43,12 @@ export class GarnetDataLakeAthena extends Construct {
   lambda_athena.addToRolePolicy(new PolicyStatement({
       actions: [
           "athena:CreateWorkGroup",
+          "athena:UpdateWorkGroup"
+      ],
+      resources: [`arn:aws:athena:${Aws.REGION}:${Aws.ACCOUNT_ID}:workgroup/garnet`]
+      }))
+  lambda_athena.addToRolePolicy(new PolicyStatement({
+      actions: [
           "glue:CreateDatabase"
       ],
       resources: ["*"] 
@@ -62,7 +68,11 @@ export class GarnetDataLakeAthena extends Construct {
   athena_provider.node.addDependency(athena_provider_log)
   const athena_resource = new CustomResource(this, 'CustomBucketAthenaResource', {
       serviceToken: athena_provider.serviceToken,
-      
+      properties: {
+        // Changing this value makes CloudFormation send an Update event, so
+        // existing workgroups get ExpectedBucketOwner on upgrade
+        expected_bucket_owner: Aws.ACCOUNT_ID
+      }
   })
 
 
