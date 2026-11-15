@@ -208,6 +208,9 @@ export interface GarnetPrivateSubProps extends NestedStackProps{
         })
 
         iot_rule_sub_role.attachInlinePolicy(iot_rule_sub_policy)
+        // Firehose validates its role when the stream is created, and the rule needs
+        // its policy to deliver, so both wait for their policies
+        kinesis_firehose.node.addDependency(role_firehose)
 
         const iot_rule_sub = new CfnTopicRule(this, "IotRuleSub", {
             ruleName: iot_rule_sub_name, 
@@ -226,6 +229,7 @@ export interface GarnetPrivateSubProps extends NestedStackProps{
             ],
             },
         })
+        iot_rule_sub.node.addDependency(iot_rule_sub_policy)
 
 
 

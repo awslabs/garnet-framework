@@ -138,6 +138,9 @@ const kinesis_firehose = new CfnDeliveryStream( this, "GarnetFirehose", {
 )
 
 lambda_transform.grantInvoke(role_firehose)
+// Firehose validates its role when the stream is created, so the role's policy
+// (bucket access, the cross-account Deny, the transform invoke) must exist first
+kinesis_firehose.node.addDependency(role_firehose)
 
 this.datalake_kinesis_firehose_delivery_stream = kinesis_firehose
 

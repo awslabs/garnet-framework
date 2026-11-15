@@ -35,6 +35,9 @@ export class GarnetLake extends NestedStack {
       })
 
       lake_stream.node.addDependency(bucket)
+      // The workgroup points at the Athena results bucket, so configure it only
+      // after the bucket custom resource has created it and verified its owner
+      athena.node.addDependency(bucket)
 
       this.bucket_name = bucket.bucket_name
       this.delivery_stream = lake_stream.datalake_kinesis_firehose_delivery_stream

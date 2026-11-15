@@ -117,3 +117,54 @@ describe('bucket custom resource ownership', () => {
     await expect(deploy()).rejects.toThrow('ACCOUNT_ID is not set')
   })
 })
+
+describe('Athena workgroup custom resource', () => {
+  const athena_send = jest.fn()
+  const glue_send = jest.fn()
+
+  const load = () => {
+    jest.resetModules()
+    jest.doMock('@aws-sdk/client-athena', () => ({
+      CreateWorkGroupCommand: command('CreateWorkGroup'),
+      UpdateWorkGroupCommand: command('UpdateWorkGroup'),
+      AthenaClient: class { send = athena_send }
+    }), { virtual: true })
+    jest.doMock('@aws-sdk/client-glue', () => ({
+      CreateDatabaseCommand: command('CreateDatabase'),
+      GlueClient: class { send = glue_send }
+    }), { virtual: true })
+    return require('../lib/stacks/garnet-lake/athena/lambda/athena/index').handler
+  }
+
+  beforeEach(() => {
+    jest.spyOn(console, 'log').mockImplementation(() => undefined)
+    process.env.BUCKET_NAME_ATHENA = ATHENA
+    process.env.CATALOG_ID = ME
+    athena_send.mockReset()
+    glue_send.mockReset().mockResolvedValue({})
+  })
+
+  afterEach(() => jest.restoreAllMocks())
+
+  const ops = () => athena_send.mock.calls.map(([c]) => c.op)
+
+  test('creates the workgroup with ExpectedBucketOwner', async () => {
+    athena_send.mockResolvedValue({})
+    await load()({ RequestType: 'Create' })
+    expect(ops()).toEqual(['CreateWorkGroup'])
+    expect(athena_send.mock.calls[0][0].input.Configuration.ResultConfiguration.ExpectedBucketOwner).toBe(ME)
+  })
+
+  test('updates an existing workgroup with ExpectedBucketOwner', async () => {
+    athena_send.mockRejectedValueOnce(new Error('WorkGroup is already created')).mockResolvedValue({})
+    await load()({ RequestType: 'Update' })
+    expect(ops()).toEqual(['CreateWorkGroup', 'UpdateWorkGroup'])
+    expect(athena_send.mock.calls[1][0].input.ConfigurationUpdates.ResultConfigurationUpdates.ExpectedBucketOwner).toBe(ME)
+  })
+
+  test('surfaces any other create failure instead of trying an update', async () => {
+    athena_send.mockRejectedValueOnce(new Error('You do not seem to have access to the S3 location of your query results'))
+    await expect(load()({ RequestType: 'Create' })).rejects.toThrow('access to the S3 location')
+    expect(ops()).toEqual(['CreateWorkGroup'])
+  })
+})
