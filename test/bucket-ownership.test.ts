@@ -168,3 +168,6 @@ describe('Athena workgroup custom resource', () => {
     expect(ops()).toEqual(['CreateWorkGroup'])
   })
 })
+
+// A module, so its top-level names do not collide with other test files
+export {}

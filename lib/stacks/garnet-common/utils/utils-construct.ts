@@ -97,13 +97,20 @@ export class Utils extends Construct {
             timeout: Duration.seconds(50),
             architecture: Architecture.ARM_64,
             environment: {
-              SQS_QUEUES: JSON.stringify(sqs_urls)
+              SQS_QUEUES: JSON.stringify(sqs_urls),
+              QUEUE_PREFIX: 'garnet-scorpiobroker-'
             }
       })
       scorpio_sqs_lambda.node.addDependency(scorpio_sqs_lambda_log)
       scorpio_sqs_lambda.addToRolePolicy(new PolicyStatement({
         actions: ["sqs:DeleteQueue"],
-        resources: [`arn:aws:sqs:${Aws.REGION}:${Aws.ACCOUNT_ID}:garnet-scorpiobroker-*`] 
+        resources: [`arn:aws:sqs:${Aws.REGION}:${Aws.ACCOUNT_ID}:garnet-scorpiobroker-*`]
+        }))
+      // ListQueues has no resource-level permissions. It only returns URLs; deletion
+      // stays scoped to the Garnet prefix above
+      scorpio_sqs_lambda.addToRolePolicy(new PolicyStatement({
+        actions: ["sqs:ListQueues"],
+        resources: ["*"]
         }))
 
         const scorpio_sqs_provider_log = new LogGroup(this, 'LambdaScorpioSqsProviderLogs', {
