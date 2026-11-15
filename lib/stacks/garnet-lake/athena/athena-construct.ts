@@ -47,6 +47,15 @@ export class GarnetDataLakeAthena extends Construct {
       ],
       resources: [`arn:aws:athena:${Aws.REGION}:${Aws.ACCOUNT_ID}:workgroup/garnet`]
       }))
+  // With ExpectedBucketOwner set, Athena checks the results bucket's owner with the
+  // caller's credentials. Without this, Create and Update fail once the bucket exists.
+  // A bucket owned by another account is still rejected.
+  lambda_athena.addToRolePolicy(new PolicyStatement({
+      actions: [
+          "s3:GetBucketLocation"
+      ],
+      resources: [`arn:aws:s3:::${garnet_bucket_athena}`]
+      }))
   lambda_athena.addToRolePolicy(new PolicyStatement({
       actions: [
           "glue:CreateDatabase"

@@ -20,6 +20,8 @@ All notable changes to the Garnet Framework will be documented in this file.
 - **AWS IoT Thing deletion**: Deleting a Thing referenced an undefined variable, so the corresponding entity was never removed from the broker
 - **Registry Subscription Manager autoscaling**: Maximum task count was set from the *minimum* capacity parameter, preventing the service from scaling out in the distributed architecture
 - Removed a trailing space in the `entityOperations/upsert` query string used by the AWS IoT Thing and Thing Group sync functions
+- **Fresh installs failed on Aurora**: AWS no longer offers Aurora PostgreSQL 16.6, so a new deployment of 1.6.0 fails with `Cannot find version 16.6 for aurora-postgresql`. 1.7.0 deploys 16.11
+- **Deployment ordering in the data lake and private subscription stacks**: several resources used a name or permission without a CloudFormation reference to it, so they could be created before it existed or deleted after it was gone. Each now declares the dependency: the Athena workgroup waits for the buckets to be created and verified, both Firehose streams wait for their role policy (Firehose validates the role when the stream is created), and the IoT subscription rule waits for its policy. Dependencies also order deletion in reverse
 
 ### Enhancements
 

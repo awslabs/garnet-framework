@@ -69,6 +69,19 @@ describe('data lake stack ordering', () => {
     expect(waits_for(lake_resources, athena)).toContain(bucket)
   })
 
+  // Athena checks ExpectedBucketOwner with the caller's credentials. Without
+  // GetBucketLocation the workgroup call fails whenever the bucket already exists,
+  // which after the ordering above is every install and upgrade
+  test('Athena workgroup runs with permission to check the results bucket owner', () => {
+    const athena = find(lake_resources, 'AWS::CloudFormation::CustomResource', 'CustomBucketAthenaResource')
+    const deps = waits_for(lake_resources, athena)
+    const grants = [...deps].filter(id => lake_resources[id].Type === 'AWS::IAM::Policy').some(id =>
+      lake_resources[id].Properties.PolicyDocument.Statement.some((s: any) =>
+        [s.Action].flat().includes('s3:GetBucketLocation') &&
+        JSON.stringify(s.Resource).includes('athena-results')))
+    expect(grants).toBe(true)
+  })
+
   test('lake Firehose waits for the buckets and for its role policy', () => {
     const stream = find(lake_resources, 'AWS::KinesisFirehose::DeliveryStream', 'GarnetFirehose')
     const policy = find(lake_resources, 'AWS::IAM::Policy', 'LakeStreamFirehoseRoleDefaultPolicy')
