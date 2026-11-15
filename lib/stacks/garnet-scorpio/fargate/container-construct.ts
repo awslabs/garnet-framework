@@ -1138,8 +1138,10 @@ export class GarnetScorpioFargate extends Construct {
          * strategy, so the concentrated path is built explicitly here instead.
          *
          * Note this is a different resource topology from the rolling path: switching an
-         * existing stack between strategies replaces the load balancer and the broker
-         * gets a new internal DNS name. See DEPLOYMENT.md before flipping it.
+         * existing stack between strategies replaces the load balancer and the service,
+         * and the broker gets a new internal DNS name. CloudFormation creates the new ones
+         * before deleting the old, so their physical names must differ from the rolling
+         * path's. See DEPLOYMENT.md before flipping it.
          */
         const fargate_alb = new ApplicationLoadBalancer(this, 'ScorpioLoadBalancerBlueGreen', {
             vpc: props.vpc,
