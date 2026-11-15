@@ -66,6 +66,14 @@ export class GarnetScorpioFargate extends Construct {
             vpc: props.vpc,
             securityGroupName:  garnet_nomenclature.garnet_broker_sg_alb
         })
+        // The broker load balancers are internal and everything that calls them (the API
+        // Gateway VPC link and the VPC-attached functions) runs inside the VPC, so ingress
+        // is the VPC CIDR rather than 0.0.0.0/0. The rules are the same under every
+        // strategy on purpose: this group survives a strategy switch, CloudFormation
+        // applies its changes first, and the old load balancer is still serving then
+        const broker_callers = Peer.ipv4(props.vpc.vpcCidrBlock)
+        sg_alb.addIngressRule(broker_callers, Port.tcp(80), 'Broker API from inside the VPC')
+        sg_alb.addIngressRule(broker_callers, Port.tcp(Parameters.deployment_test_listener_port), 'Blue/green test listener from inside the VPC')
 
 
         // FARGATE SECURITY GROUP 
@@ -305,7 +313,8 @@ export class GarnetScorpioFargate extends Construct {
             defaultAction: ListenerAction.fixedResponse(404, {
                 messageBody: "Not Found"
             }), 
-            port: 80
+            port: 80,
+            open: false
         })
     
         this.fargate_alb = fargate_alb
@@ -1155,6 +1164,7 @@ export class GarnetScorpioFargate extends Construct {
 
         const production_listener = fargate_alb.addListener('ScorpioProductionListener', {
             port: 80,
+            open: false,
             defaultAction: ListenerAction.fixedResponse(404, { messageBody: "Not Found" })
         })
 
@@ -1163,6 +1173,7 @@ export class GarnetScorpioFargate extends Construct {
         const test_listener = fargate_alb.addListener('ScorpioTestListener', {
             port: Parameters.deployment_test_listener_port,
             protocol: ApplicationProtocol.HTTP,
+            open: false,
             defaultAction: ListenerAction.fixedResponse(404, { messageBody: "Not Found" })
         })
 
@@ -1260,6 +1271,7 @@ export class GarnetScorpioFargate extends Construct {
             // /q/health answers, so a short grace period kills tasks mid-startup
             healthCheckGracePeriod: Duration.seconds(120),
             publicLoadBalancer: false,
+            openListener: false,
             loadBalancerName: `${garnet_nomenclature.garnet_load_balancer}-${deployment_params.architecture}`,
             taskImageOptions: {
                 containerName: all_in_one_container_name,
@@ -1286,6 +1298,9 @@ export class GarnetScorpioFargate extends Construct {
             scaleInCooldown: Duration.seconds(10),
             scaleOutCooldown: Duration.seconds(30)
         })
+
+        // Same rule as sg_alb above. This load balancer has its own security group
+        fargate_alb.loadBalancer.connections.allowFrom(Peer.ipv4(props.vpc.vpcCidrBlock), Port.tcp(80), 'Broker API from inside the VPC')
 
         this.fargate_alb = fargate_alb.loadBalancer
 

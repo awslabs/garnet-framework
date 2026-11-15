@@ -45,6 +45,7 @@ All notable changes to the Garnet Framework will be documented in this file.
 - Updated `axios` in the Lambda layer to 1.19.0, and `aws-cdk-lib` to 2.266.0, resolving all reported advisories in both dependency trees
 - The data lake and Athena results buckets are now created with default SSE-S3 encryption and all four public access blocks enabled. Hardening is re-applied on each deployment, so buckets created by earlier versions are covered
 - Enforced TLS-only access on the ingestion queue and its dead letter queue
+- The broker load balancers accept traffic only from inside the VPC. They are internal, but their listeners allowed `0.0.0.0/0`, which also admitted networks connected through peering, Transit Gateway or VPN. Every Garnet caller (the API Gateway VPC link and the ingestion, IoT and subscription functions) runs inside the VPC. If you call the broker load balancer directly from another network, add an ingress rule for it
 - Disabled RDS Proxy debug logging, which wrote every SQL statement (including data values) to CloudWatch Logs
 
 ## [1.6.0] - 2026-03-18

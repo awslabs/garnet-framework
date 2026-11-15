@@ -198,6 +198,40 @@ describe('broker deployment strategy', () => {
     })
   })
 
+  describe('load balancer ingress', () => {
+    const lb_groups = (resources: Record<string, any>) => Object.values(resources)
+      .filter((r: any) => r.Type === 'AWS::ElasticLoadBalancingV2::LoadBalancer')
+      .flatMap((r: any) => r.Properties.SecurityGroups.map((g: any) => g['Fn::GetAtt'][0]))
+
+    // The load balancers are internal and every caller is inside the VPC. An open
+    // listener adds 0.0.0.0/0, which also admits peered and transit networks
+    it.each([
+      ['concentrated', 'rolling'],
+      ['concentrated', 'bluegreen'],
+      ['distributed', 'rolling']
+    ] as ['concentrated' | 'distributed', Strategy][])('%s %s accepts no traffic from 0.0.0.0/0', (architecture, strategy) => {
+      const resources = synth_broker(architecture, strategy).toJSON().Resources
+      const groups = lb_groups(resources)
+      expect(groups.length).toBeGreaterThan(0)
+      const inline = groups.flatMap(g => resources[g].Properties.SecurityGroupIngress ?? [])
+      const separate = Object.values(resources).filter((r: any) => r.Type === 'AWS::EC2::SecurityGroupIngress' &&
+        groups.includes(r.Properties.GroupId?.['Fn::GetAtt']?.[0])).map((r: any) => r.Properties)
+      expect(inline.length + separate.length).toBeGreaterThan(0)
+      expect([...inline, ...separate].filter((rule: any) => rule.CidrIp === '0.0.0.0/0' || rule.CidrIpv6 === '::/0')).toEqual([])
+    })
+
+    // This group exists under both strategies. A switch updates it before the old
+    // load balancer stops serving, so any difference cuts that load balancer off.
+    // Switching back to rolling once removed its ingress: 4m43s of 503s
+    it('the shared load balancer security group is identical under rolling and blue/green', () => {
+      const rolling = synth_broker('concentrated', 'rolling').toJSON().Resources
+      const bluegreen = synth_broker('concentrated', 'bluegreen').toJSON().Resources
+      const shared = Object.keys(bluegreen).filter(id => id in rolling && bluegreen[id].Type === 'AWS::EC2::SecurityGroup')
+      expect(shared.length).toBeGreaterThan(0)
+      for (const id of shared) expect(rolling[id].Properties).toEqual(bluegreen[id].Properties)
+    })
+  })
+
   describe('blue/green (distributed) is rejected', () => {
     it('fails fast rather than synthesizing a rollout that cannot shift atomically', () => {
       expect(() => synth_broker('distributed', 'bluegreen'))
