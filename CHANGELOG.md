@@ -2,7 +2,7 @@
 
 All notable changes to the Garnet Framework will be documented in this file. 
 
-## [Unreleased]
+## [1.7.0] - 2026-11-15
 
 ### New Features
 
@@ -32,6 +32,13 @@ All notable changes to the Garnet Framework will be documented in this file.
 
 ### Security
 
+- **Data lake bucket ownership is now verified** (bucket sniping). The data lake and Athena results bucket names are derived from the region and account ID, so another account could create them before a first deployment. Garnet previously treated any bucket with that name as its own: if the other account's bucket policy granted access, the deployment succeeded and Firehose context records and Athena query results were written to a bucket owned by someone else. Garnet now:
+  - passes `ExpectedBucketOwner` on every S3 call in the bucket custom resource and fails the deployment with `ForeignBucketError` when either bucket belongs to another account, including when the name is taken between the existence check and creation
+  - sets `ExpectedBucketOwner` on the `garnet` Athena workgroup, including existing workgroups
+  - denies the Firehose delivery roles any S3 access outside the deploying account (`aws:ResourceAccount`), so delivery stops rather than going to a foreign bucket if the bucket is ever deleted and re-created by another account
+  - scopes the bucket custom resource IAM permissions to the two Garnet buckets instead of all buckets
+  
+  Upgrading re-runs the ownership check once on existing deployments. Existing buckets owned by your account are unaffected. If the upgrade fails with `ForeignBucketError`, the bucket is owned by another account: stop using it and investigate before redeploying
 - Updated `axios` in the Lambda layer to 1.19.0, and `aws-cdk-lib` to 2.266.0, resolving all reported advisories in both dependency trees
 - The data lake and Athena results buckets are now created with default SSE-S3 encryption and all four public access blocks enabled. Hardening is re-applied on each deployment, so buckets created by earlier versions are covered
 - Enforced TLS-only access on the ingestion queue and its dead letter queue

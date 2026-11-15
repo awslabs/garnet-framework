@@ -2,7 +2,7 @@
 
 > We are working on a new version of Garnet Framework with Garnet Broker. Coming soon.
 
-#### [Version 1.6.0](./CHANGELOG.md#160---2026-03-18)
+#### [Version 1.7.0](./CHANGELOG.md#170---2026-11-15)
 
 __Explore the [documentation website of Garnet Framework](https://garnet-framework.tech/docs) to get started.__ 
 
