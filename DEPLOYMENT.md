@@ -142,7 +142,24 @@ npm run synth              # cdk synth, no AWS credentials needed
 npm run audit:deploy       # advisories in code that reaches production
 ```
 
-`npm run synth` needs no credentials, which makes it the fastest way to check an infrastructure change. Deploying does: `npx cdk deploy` with credentials for the target account.
+`npm run synth` needs no credentials, which makes it the fastest way to check an infrastructure change. Deploying does, with credentials for the target account:
+
+```bash
+npm run deploy    # cdk deploy --all
+npm run destroy   # cdk destroy --all --force
+```
+
+Use these rather than `npx cdk deploy` or `npx cdk destroy`. The CDK CLI can wait forever on one AWS call that never answers ([aws/aws-cdk-cli#2097](https://github.com/aws/aws-cdk-cli/issues/2097)), after CloudFormation has finished. The wrapper ([scripts/garnet-cdk.js](scripts/garnet-cdk.js)) watches the CLI: after 5 minutes without output (`GARNET_CDK_SILENCE_SECONDS`) it reads the stack status every 30 seconds, and once CloudFormation reports a final state it stops the CLI and exits with that result. It watches the region in `configuration.ts`, which is where the app deploys, even if `AWS_REGION` says otherwise. A destroy that fails is retried once, after printing why each resource could not be deleted. Extra arguments are passed to cdk, for example `npm run deploy -- --profile dev`.
+
+A destroy takes about 30 minutes (32 measured in ca-central-1). Every stack except the broker is gone within 8 minutes; RDS then deletes the proxy, the Aurora writer and the cluster one after another, which is most of the time. What it does with the data depends on `destroy_data`, as deployed:
+
+| | `destroy_data: false` (default) | `destroy_data: true` |
+| --- | --- | --- |
+| Aurora | final snapshot kept (billed until you delete it) | deleted, no snapshot |
+| Data lake and Athena results buckets | kept | emptied, every object version, and deleted |
+| Athena workgroup `garnet`, Glue database `garnetdb` | kept | deleted |
+
+`destroy_data` takes effect when it is deployed: set it, run `npm run deploy`, then `npm run destroy`. After the destroy, the wrapper lists what was kept, with the command that deletes each item. The data is only deleted when the stack itself is deleted, never when CloudFormation replaces a resource or rolls back an update. A bucket too large to empty within 45 minutes gets a lifecycle rule that expires its contents within a day or two, and the destroy completes.
 
 ## Setting up the pipeline
 
@@ -195,4 +212,4 @@ Verified constraints, not speculation:
 - **The blue/green test listener is not reachable from GitHub-hosted runners.** It is internal to the VPC by design, so the pipeline cannot exercise it without a runner inside the VPC.
 - **Whether Scorpio tolerates two versions against one schema concurrently is an upstream property**, not something this framework controls. That assumption underpins the whole broker-tier design. The verification above used one Scorpio version on both task sets, so it does not test two Scorpio versions running concurrently.
 - **A first deployment takes about 45 minutes**, dominated by Aurora, the RDS proxy target group, and the NAT gateway. Subsequent broker-only deployments take roughly 15-20 minutes including the bake.
-- **`cdk destroy` does not remove everything.** The Aurora cluster has `DeletionPolicy: Snapshot`, so a final snapshot is retained and continues to bill; the data lake and Athena buckets are created by a custom resource that deliberately does not delete them. After tearing down a test environment, check for leftover snapshots (`aws rds describe-db-cluster-snapshots --snapshot-type manual`) and `garnet-datalake-*` buckets.
+- **A destroy keeps the data by default.** See [Local development](#local-development) for `destroy_data` and what is kept. The CDKToolkit bootstrap stack is never deleted.
