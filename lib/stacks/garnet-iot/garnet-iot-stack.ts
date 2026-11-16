@@ -1,3 +1,4 @@
+import { SecurityGroup } from "aws-cdk-lib/aws-ec2"
 import { NestedStack, NestedStackProps, RemovalPolicy} from "aws-cdk-lib";
 import { Construct } from "constructs"
 import { GarnetIotGroup } from "./iot-group/iot-group-construct";
@@ -8,6 +9,7 @@ import { AwsCustomResource, AwsCustomResourcePolicy, PhysicalResourceId } from "
 import { LogGroup, RetentionDays } from "aws-cdk-lib/aws-logs";
 
 export interface GarnetIotProps extends NestedStackProps {
+    readonly sg_lambda: SecurityGroup,
     vpc: Vpc, 
     dns_context_broker: string
 }
@@ -76,10 +78,12 @@ export class GarnetIot extends NestedStack {
 
       const iot_group_construct = new GarnetIotGroup(this, 'GarnetIotGroup', {
         vpc: props.vpc,
+        sg_lambda: props.sg_lambda,
         dns_context_broker: props.dns_context_broker
       })
       const iot_presence_construct = new GarnetIotThing(this, 'GarnetIotThing',{
         vpc: props.vpc,
+        sg_lambda: props.sg_lambda,
         dns_context_broker: props.dns_context_broker
       })
     }

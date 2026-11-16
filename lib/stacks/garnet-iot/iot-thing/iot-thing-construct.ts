@@ -1,3 +1,4 @@
+import { SecurityGroup } from "aws-cdk-lib/aws-ec2"
 import { Aws, Duration, Names, RemovalPolicy } from "aws-cdk-lib";
 import { Runtime, Function, Code, Architecture, LayerVersion, CfnPermission } from "aws-cdk-lib/aws-lambda";
 import { LogGroup, RetentionDays } from "aws-cdk-lib/aws-logs";
@@ -17,6 +18,7 @@ import { Parameters } from "../../../../configuration";
 
 
 export interface GarnetIotThingProps {
+    readonly sg_lambda: SecurityGroup,
     vpc: Vpc, 
     dns_context_broker: string
 }
@@ -58,6 +60,7 @@ export class GarnetIotThing extends Construct {
           functionName: garnet_nomenclature.garnet_iot_presence_lambda,
           description: 'Garnet IoT Things Presence- Function that updates presence for Iot MQTT connected things',
                 vpc: props.vpc,
+                securityGroups: [props.sg_lambda],
                 vpcSubnets: {
                   subnetType: SubnetType.PRIVATE_WITH_EGRESS,
                 },
@@ -145,6 +148,7 @@ export class GarnetIotThing extends Construct {
           functionName: `${garnet_nomenclature.garnet_iot_lifecycle_lambda}`,
           description: 'Garnet AWS IoT Things  Sync - Function that handles Thing lifecycle',
           vpc: props.vpc,
+          securityGroups: [props.sg_lambda],
           vpcSubnets: {
             subnetType: SubnetType.PRIVATE_WITH_EGRESS,
           },

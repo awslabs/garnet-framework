@@ -62,7 +62,9 @@ runs:
     - name: Deploy
       shell: bash
       run: |
-        npx cdk deploy \
+        # The wrapper ends the job from the CloudFormation result if cdk stops
+        # responding (aws/aws-cdk-cli#2097), instead of waiting for the job timeout
+        node scripts/garnet-cdk.js deploy \
           --require-approval never \
           --outputs-file cdk-outputs.json \
           --progress events

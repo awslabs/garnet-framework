@@ -1,3 +1,4 @@
+import { SecurityGroup } from "aws-cdk-lib/aws-ec2"
 import { Aws, Duration, RemovalPolicy } from "aws-cdk-lib";
 import { CfnIntegration, CfnRoute } from "aws-cdk-lib/aws-apigatewayv2";
 import { Vpc } from "aws-cdk-lib/aws-ec2";
@@ -20,6 +21,7 @@ import { deployment_params } from "../../../../architecture";
 import { Queue } from "aws-cdk-lib/aws-sqs";
 
 export interface GarnetApiCommonProps {
+    readonly sg_lambda: SecurityGroup,
   readonly api_ref: string;
   readonly vpc: Vpc;
   dns_context_broker: string;
@@ -59,6 +61,7 @@ export class GarnetApiCommon extends Construct {
     const lambda_garnet_version = new Function(this, "LambdaGarnetVersion", {
       functionName: `garnet-api-version-lambda`,
       vpc: props.vpc,
+      securityGroups: [props.sg_lambda],
       description: "Garnet API - Function that returns the Garnet Version",
       runtime: Runtime.NODEJS_24_X,
       code: Code.fromAsset(lambda_garnet_version_path),

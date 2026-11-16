@@ -67,7 +67,8 @@ export default tseslint.config(
         process: 'readonly',
         console: 'readonly',
         Buffer: 'readonly',
-        __dirname: 'readonly'
+        __dirname: 'readonly',
+        setTimeout: 'readonly'
       }
     },
     rules: {
@@ -83,7 +84,7 @@ export default tseslint.config(
 
   // Build and pipeline tooling
   {
-    files: ['jest.config.js', 'install.js', '.github/scripts/*.js'],
+    files: ['jest.config.js', 'install.js', '.github/scripts/*.js', 'scripts/*.js'],
     languageOptions: {
       ecmaVersion: 2022,
       sourceType: 'commonjs',

@@ -1,0 +1,189 @@
+#!/usr/bin/env node
+/**
+ * Runs `cdk deploy` or `cdk destroy` and makes sure it ends.
+ *
+ * The CDK CLI can wait forever on one AWS call that never gets a response: its
+ * SDK request timeout only logs a warning and never fails the request
+ * (https://github.com/aws/aws-cdk-cli/issues/2097). CloudFormation finishes, the
+ * CLI does not. This wrapper watches the CLI output. When the CLI has been
+ * silent for a while, or prints that warning, it asks CloudFormation for the
+ * stack status. If the stack has reached a final state, it stops the CLI and
+ * exits with that result. Otherwise it keeps waiting.
+ *
+ * Usage: node scripts/garnet-cdk.js deploy|destroy [cdk options]
+ */
+
+const { spawn } = require('child_process')
+const fs = require('fs')
+const { CloudFormationClient, DescribeStacksCommand } = require('@aws-sdk/client-cloudformation')
+const { RDSClient, DescribeDBClusterSnapshotsCommand } = require('@aws-sdk/client-rds')
+const { S3Client, HeadBucketCommand } = require('@aws-sdk/client-s3')
+
+const STACK_NAME = 'Garnet'
+const SILENCE_MS = Number(process.env.GARNET_CDK_SILENCE_SECONDS || 300) * 1000
+const CHECK_MS = Number(process.env.GARNET_CDK_CHECK_SECONDS || 30) * 1000
+const HANG_WARNING = 'exceeded the configured'
+const DB_CLUSTER = 'garnet-aurora-cluster'
+
+const DEPLOY_DONE = ['CREATE_COMPLETE', 'UPDATE_COMPLETE']
+const DEPLOY_FAILED = ['CREATE_FAILED', 'ROLLBACK_COMPLETE', 'ROLLBACK_FAILED', 'UPDATE_ROLLBACK_COMPLETE',
+  'UPDATE_ROLLBACK_FAILED', 'UPDATE_FAILED', 'DELETE_COMPLETE', 'DELETE_FAILED', 'IMPORT_ROLLBACK_COMPLETE']
+
+const option = (args, name) => {
+  const i = args.findIndex(a => a === name || a.startsWith(`${name}=`))
+  if (i < 0) return undefined
+  return args[i].includes('=') ? args[i].split('=').slice(1).join('=') : args[i + 1]
+}
+
+/** The stack as CloudFormation sees it now, or null when it does not exist. */
+const describe = async (cfn) => {
+  try {
+    const { Stacks } = await cfn.send(new DescribeStacksCommand({ StackName: STACK_NAME }))
+    return Stacks[0]
+  } catch (e) {
+    if (/does not exist/.test(e.message)) return null
+    throw e
+  }
+}
+
+/**
+ * Whether the operation started at `started` is over, and how it ended.
+ * Returns undefined while it is still running or cannot be told apart from an
+ * earlier operation.
+ */
+const outcome = (command, stack, started) => {
+  if (command === 'destroy') {
+    if (!stack) return { ok: true, status: 'deleted' }
+    if (stack.StackStatus === 'DELETE_FAILED') return { ok: false, status: stack.StackStatus }
+    return undefined
+  }
+  if (!stack) return undefined
+  // A final state from before this run says nothing about this run
+  const changed = new Date(stack.LastUpdatedTime || stack.CreationTime).getTime()
+  if (changed < started) return undefined
+  if (DEPLOY_DONE.includes(stack.StackStatus)) return { ok: true, status: stack.StackStatus }
+  if (DEPLOY_FAILED.includes(stack.StackStatus)) return { ok: false, status: stack.StackStatus }
+  return undefined
+}
+
+/** cdk writes the outputs file only when it exits on its own, so write it from the stack. */
+const write_outputs = (path, stack) => {
+  const outputs = Object.fromEntries((stack.Outputs || []).map(o => [o.OutputKey, o.OutputValue]))
+  fs.writeFileSync(path, JSON.stringify({ [STACK_NAME]: outputs }, null, 2))
+}
+
+/**
+ * After a destroy, what is still there. destroy_data decides this at deploy
+ * time, so check the account rather than the configuration file.
+ */
+const report_kept = async (region, account, started) => {
+  const kept = []
+  try {
+    const { DBClusterSnapshots } = await new RDSClient({ region }).send(new DescribeDBClusterSnapshotsCommand({ DBClusterIdentifier: DB_CLUSTER, SnapshotType: 'manual' }))
+    for (const snap of DBClusterSnapshots || []) {
+      const fresh = new Date(snap.SnapshotCreateTime).getTime() >= started - 60000
+      kept.push(`Aurora snapshot ${snap.DBClusterSnapshotIdentifier} (${snap.AllocatedStorage ?? '?'} GiB${fresh ? ', taken by this destroy' : ''}). Billed until deleted:\n` +
+        `    aws rds delete-db-cluster-snapshot --region ${region} --db-cluster-snapshot-identifier ${snap.DBClusterSnapshotIdentifier}`)
+    }
+  } catch (e) {
+    kept.push(`Could not list Aurora snapshots (${e.name})`)
+  }
+  const s3 = new S3Client({ region })
+  for (const bucket of [`garnet-datalake-${region}-${account}`, `garnet-datalake-${region}-${account}-athena-results`]) {
+    try {
+      await s3.send(new HeadBucketCommand({ Bucket: bucket, ExpectedBucketOwner: account }))
+      kept.push(`Bucket ${bucket}`)
+    } catch (e) {
+      if (e.$metadata?.httpStatusCode !== 404) kept.push(`Could not check bucket ${bucket} (${e.name})`)
+    }
+  }
+  if (kept.some(k => k.startsWith('Bucket'))) kept.push(`Athena workgroup garnet and Glue database garnetdb`)
+  if (!kept.length) {
+    console.error('\ngarnet-cdk: nothing was kept. The data was deleted with the stack (destroy_data).')
+    return
+  }
+  console.error(`\ngarnet-cdk: the stack is deleted. This data was kept on purpose (destroy_data is false):\n` +
+    kept.map(k => `  - ${k}`).join('\n') +
+    `\nTo have destroy delete it, set destroy_data: true in configuration.ts and deploy before destroying.`)
+}
+
+const main = async () => {
+  const [command, ...rest] = process.argv.slice(2)
+  if (!['deploy', 'destroy'].includes(command)) {
+    console.error('usage: node scripts/garnet-cdk.js deploy|destroy [cdk options]')
+    process.exit(2)
+  }
+  const profile = option(rest, '--profile')
+  if (profile) process.env.AWS_PROFILE = profile
+  const { Parameters } = loadParameters()
+  const cfn = new CloudFormationClient({ region: process.env.AWS_REGION || Parameters.aws_region })
+
+  const started = Date.now()
+  const before = await describe(cfn).catch(() => null)
+  const region = await cfn.config.region()
+  const account = before ? before.StackId.split(':')[4] : undefined
+  const args = [command, ...(command === 'destroy' && !rest.includes('--force') ? ['--force'] : []), ...rest]
+  const cdk = spawn('npx', ['cdk', ...args], { stdio: ['inherit', 'pipe', 'pipe'] })
+  let last_output = Date.now()
+  let warned = false
+  const relay = (target) => (chunk) => {
+    last_output = Date.now()
+    if (chunk.toString().includes(HANG_WARNING)) warned = true
+    target.write(chunk)
+  }
+  cdk.stdout.on('data', relay(process.stdout))
+  cdk.stderr.on('data', relay(process.stderr))
+
+  let settled = false
+  const exited = new Promise(resolve => cdk.on('exit', (code, signal) => resolve(code ?? (signal ? 1 : 0))))
+
+  const watch = async () => {
+    while (!settled) {
+      await new Promise(r => setTimeout(r, CHECK_MS))
+      if (settled) return
+      if (!warned && Date.now() - last_output < SILENCE_MS) continue
+      let stack
+      try {
+        stack = await describe(cfn)
+      } catch (e) {
+        console.error(`garnet-cdk: could not read the stack status (${e.name}). Still waiting`)
+        continue
+      }
+      const result = outcome(command, stack, started)
+      if (!result) {
+        console.error(`garnet-cdk: no output from cdk for ${Math.round((Date.now() - last_output) / 1000)}s. ` +
+          `CloudFormation reports ${stack ? stack.StackStatus : 'no stack yet'}, still waiting`)
+        warned = false
+        last_output = Date.now()
+        continue
+      }
+      settled = true
+      console.error(`\ngarnet-cdk: CloudFormation reports ${result.status}, but cdk stopped responding ` +
+        `(a known CDK CLI issue, aws/aws-cdk-cli#2097). Stopping cdk and using the CloudFormation result.`)
+      if (result.ok && command === 'deploy') {
+        const outputs_file = option(rest, '--outputs-file')
+        if (outputs_file) write_outputs(outputs_file, stack)
+      }
+      cdk.kill('SIGTERM')
+      setTimeout(() => cdk.kill('SIGKILL'), 5000).unref()
+      return result.ok ? 0 : 1
+    }
+  }
+
+  const code = (await Promise.race([exited.then(c => { settled = true; return c }), watch()])) ?? 1
+  if (command === 'destroy' && code === 0 && account) await report_kept(region, account, started)
+  process.exit(code)
+}
+
+// configuration.ts is TypeScript. The region is all this script needs from it
+const loadParameters = () => {
+  const source = fs.readFileSync(`${__dirname}/../configuration.ts`, 'utf8')
+  const region = source.match(/aws_region:\s*["']([^"']+)["']/)
+  return { Parameters: { aws_region: region ? region[1] : undefined } }
+}
+
+if (require.main === module) {
+  main().catch(e => { console.error(e); process.exit(1) })
+}
+
+module.exports = { outcome, report_kept }

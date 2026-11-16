@@ -10,6 +10,7 @@ import { GarnetLake } from './stacks/garnet-lake/garnet-lake-stack'
 import { GarnetIot } from './stacks/garnet-iot/garnet-iot-stack'
 import { GarnetPrivateSub } from './stacks/garnet-privatesub/garnet-privatesub-stack'
 import { GarnetApi } from './stacks/garnet-api/garnet-api-stack'
+import { VpcLambdaRelease } from './destroy/vpc-lambda-release'
 
 export class GarnetStack extends Stack {
 
@@ -38,11 +39,13 @@ export class GarnetStack extends Stack {
     const garnet_ingestion_stack = new GarnetIngestionStack(this, 'GarnetIngestion', {
       dns_context_broker: garnet_broker_stack.dns_context_broker, 
       vpc: garnet_common.vpc,
+      sg_lambda: garnet_common.sg_lambda,
 
     })
     
     const garnet_iot_stack = new GarnetIot(this, 'GarnetIoT', {
       vpc: garnet_common.vpc, 
+      sg_lambda: garnet_common.sg_lambda,
       dns_context_broker: garnet_broker_stack.dns_context_broker,
     })
 
@@ -53,6 +56,7 @@ export class GarnetStack extends Stack {
 
     const garnet_api = new GarnetApi(this, 'GarnetApi', {
       vpc: garnet_common.vpc, 
+      sg_lambda: garnet_common.sg_lambda,
       garnet_ingestion_sqs: garnet_ingestion_stack.sqs_garnet_ingestion,
       dns_context_broker: garnet_broker_stack.dns_context_broker,
       garnet_private_endpoint: garnet_privatesub.private_sub_endpoint,
@@ -61,6 +65,13 @@ export class GarnetStack extends Stack {
   })
 
     const garnet_ops_stack = new GarnetOps(this, 'GarnetOps', {})
+
+    // Deleted before every nested stack, so a destroy releases all VPC functions at once
+    new VpcLambdaRelease(this, 'VpcLambdaRelease', {
+      vpc: garnet_common.vpc,
+      releases: [garnet_api, garnet_iot_stack, garnet_ingestion_stack, garnet_privatesub, garnet_broker_stack,
+        garnet_datalake, garnet_ops_stack, garnet_common]
+    })
 
     new CfnOutput(this, 'GarnetVersion', {
       value: garnet_constant.garnet_version,

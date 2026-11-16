@@ -1,3 +1,4 @@
+import { SecurityGroup } from "aws-cdk-lib/aws-ec2"
 import { Duration, NestedStack, NestedStackProps, RemovalPolicy, Stack } from 'aws-cdk-lib'
 import { SubnetType, Vpc } from 'aws-cdk-lib/aws-ec2'
 import { Code, LayerVersion, Runtime, Function,Architecture} from "aws-cdk-lib/aws-lambda"
@@ -10,6 +11,7 @@ import { deployment_params } from '../../../architecture'
 import { SqsEventSource } from 'aws-cdk-lib/aws-lambda-event-sources'
 
 export interface GarnetIngestionStackProps extends NestedStackProps {
+    readonly sg_lambda: SecurityGroup,
   dns_context_broker: string,
   vpc: Vpc
 }
@@ -69,6 +71,7 @@ export class GarnetIngestionStack extends NestedStack {
             functionName: garnet_nomenclature.garnet_ingestion_update_broker_lambda,
             description: 'Garnet Ingestion- Function that updates the context broker',
             vpc: props.vpc,
+            securityGroups: [props.sg_lambda],
             vpcSubnets: {
               subnetType: SubnetType.PRIVATE_WITH_EGRESS,
             },

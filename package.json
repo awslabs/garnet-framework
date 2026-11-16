@@ -13,10 +13,15 @@
     "test": "jest",
     "audit:deploy": "npm audit --omit=dev && npm audit --prefix lib/layers/nodejs",
     "synth": "cdk synth --quiet",
+    "deploy": "node scripts/garnet-cdk.js deploy --all",
+    "destroy": "node scripts/garnet-cdk.js destroy --all",
     "cdk": "cdk",
     "preinstall": "node install.js"
   },
   "devDependencies": {
+    "@aws-sdk/client-cloudformation": "^3.1169.0",
+    "@aws-sdk/client-rds": "^3.1169.0",
+    "@aws-sdk/client-s3": "^3.1169.0",
     "@eslint/js": "^9.39.5",
     "@types/jest": "^30.0.0",
     "@types/node": "^24.13.3",
