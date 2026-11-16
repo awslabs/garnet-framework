@@ -220,6 +220,20 @@ describe('broker deployment strategy', () => {
       expect([...inline, ...separate].filter((rule: any) => rule.CidrIp === '0.0.0.0/0' || rule.CidrIpv6 === '::/0')).toEqual([])
     })
 
+    // The SQS and SNS endpoints are called only by broker tasks inside the VPC
+    it.each([
+      ['concentrated', 'rolling'],
+      ['concentrated', 'bluegreen'],
+      ['distributed', 'rolling']
+    ] as ['concentrated' | 'distributed', Strategy][])('%s %s: no broker security group accepts 0.0.0.0/0', (architecture, strategy) => {
+      const resources = synth_broker(architecture, strategy).toJSON().Resources
+      const rules = Object.values(resources).flatMap((r: any) =>
+        r.Type === 'AWS::EC2::SecurityGroup' ? (r.Properties.SecurityGroupIngress ?? []) :
+        r.Type === 'AWS::EC2::SecurityGroupIngress' ? [r.Properties] : [])
+      expect(rules.length).toBeGreaterThan(0)
+      expect(rules.filter((rule: any) => rule.CidrIp === '0.0.0.0/0' || rule.CidrIpv6 === '::/0')).toEqual([])
+    })
+
     // This group exists under both strategies. A switch updates it before the old
     // load balancer stops serving, so any difference cuts that load balancer off.
     // Switching back to rolling once removed its ingress: 4m43s of 503s

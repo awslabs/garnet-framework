@@ -213,7 +213,8 @@ export class GarnetScorpioFargate extends Construct {
             vpc: props.vpc,
             allowAllOutbound: true
         })
-        sg_garnet_vpc_endpoint.addIngressRule(Peer.anyIpv4(), Port.tcp(443))
+        // Only the broker tasks inside the VPC call these endpoints
+        sg_garnet_vpc_endpoint.addIngressRule(Peer.ipv4(props.vpc.vpcCidrBlock), Port.tcp(443), 'SQS from inside the VPC')
 
 
 
@@ -234,7 +235,7 @@ export class GarnetScorpioFargate extends Construct {
             vpc: props.vpc,
             allowAllOutbound: true
         })
-        sg_garnet_sns_vpc_endpoint.addIngressRule(Peer.anyIpv4(), Port.tcp(443))
+        sg_garnet_sns_vpc_endpoint.addIngressRule(Peer.ipv4(props.vpc.vpcCidrBlock), Port.tcp(443), 'SNS from inside the VPC')
 
 
 

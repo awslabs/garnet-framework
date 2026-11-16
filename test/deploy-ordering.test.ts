@@ -110,3 +110,15 @@ describe('private subscription stack ordering', () => {
     expect(waits_for(sub_resources, mapping)).toContain(queue)
   })
 })
+
+// Every caller of the private subscription endpoint is inside the VPC. 0.0.0.0/0 also
+// admits any network routed into it (peering, VPN, Transit Gateway)
+describe('private subscription endpoint ingress', () => {
+  test('accepts no traffic from 0.0.0.0/0', () => {
+    const rules = Object.values(sub_resources).flatMap((r: any) =>
+      r.Type === 'AWS::EC2::SecurityGroup' ? (r.Properties.SecurityGroupIngress ?? []) :
+      r.Type === 'AWS::EC2::SecurityGroupIngress' ? [r.Properties] : [])
+    expect(rules.length).toBeGreaterThan(0)
+    expect(rules.filter((rule: any) => rule.CidrIp === '0.0.0.0/0' || rule.CidrIpv6 === '::/0')).toEqual([])
+  })
+})

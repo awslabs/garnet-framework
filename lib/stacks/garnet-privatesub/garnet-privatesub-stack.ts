@@ -39,7 +39,8 @@ export interface GarnetPrivateSubProps extends NestedStackProps{
             vpc: props.vpc,
             allowAllOutbound: true
         })
-        sg_garnet_vpc_endpoint.addIngressRule(Peer.anyIpv4(), Port.tcp(443))
+        // The broker delivers notifications from inside the VPC
+        sg_garnet_vpc_endpoint.addIngressRule(Peer.ipv4(props.vpc.vpcCidrBlock), Port.tcp(443), 'Private subscription API from inside the VPC')
 
         // VPC ENDPOINT  
         const vpc_endpoint = new InterfaceVpcEndpoint(this, 'GarnetPrivateSubEndpoint', {
