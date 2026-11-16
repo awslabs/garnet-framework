@@ -92,7 +92,7 @@ const report_kept = async (region, account, started) => {
     const { DBClusterSnapshots } = await new RDSClient({ region }).send(new DescribeDBClusterSnapshotsCommand({ DBClusterIdentifier: DB_CLUSTER, SnapshotType: 'manual' }))
     for (const snap of DBClusterSnapshots || []) {
       const fresh = new Date(snap.SnapshotCreateTime).getTime() >= started - 60000
-      kept.push(`Aurora snapshot ${snap.DBClusterSnapshotIdentifier} (${snap.AllocatedStorage ?? '?'} GiB${fresh ? ', taken by this destroy' : ''}). Billed until deleted:\n` +
+      kept.push(`Aurora snapshot ${snap.DBClusterSnapshotIdentifier} (${snap.AllocatedStorage ?? '?'} GiB, ${fresh ? 'taken by this destroy' : `from an earlier destroy, ${snap.SnapshotCreateTime.toISOString?.() ?? snap.SnapshotCreateTime}`}). Billed until deleted:\n` +
         `    aws rds delete-db-cluster-snapshot --region ${region} --db-cluster-snapshot-identifier ${snap.DBClusterSnapshotIdentifier}`)
     }
   } catch (e) {
@@ -107,14 +107,17 @@ const report_kept = async (region, account, started) => {
       if (e.$metadata?.httpStatusCode !== 404) kept.push(`Could not check bucket ${bucket} (${e.name})`)
     }
   }
-  if (kept.some(k => k.startsWith('Bucket'))) kept.push(`Athena workgroup garnet and Glue database garnetdb`)
+  const buckets_kept = kept.some(k => k.startsWith('Bucket'))
+  if (buckets_kept) kept.push(`Athena workgroup garnet and Glue database garnetdb`)
   if (!kept.length) {
-    console.error('\ngarnet-cdk: nothing was kept. The data was deleted with the stack (destroy_data).')
+    console.error('\ngarnet-cdk: the stack is deleted, and no Garnet data is left in the account.')
     return
   }
-  console.error(`\ngarnet-cdk: the stack is deleted. This data was kept on purpose (destroy_data is false):\n` +
+  // Kept by this destroy only when destroy_data was off: the buckets stay, or a snapshot was just taken
+  const kept_now = buckets_kept || kept.some(k => k.includes('taken by this destroy'))
+  console.error(`\ngarnet-cdk: the stack is deleted. Still in the account:\n` +
     kept.map(k => `  - ${k}`).join('\n') +
-    `\nTo have destroy delete it, set destroy_data: true in configuration.ts and deploy before destroying.`)
+    (kept_now ? `\nThis destroy kept the data because destroy_data is false. To have destroy delete it, set destroy_data: true in configuration.ts and deploy before destroying.` : ''))
 }
 
 /**
@@ -156,6 +159,14 @@ const run_cdk = async (cfn, command, args, rest, started, ref = { id: STACK_NAME
   let verdict
   const exited = new Promise(resolve => cdk.on('exit', (code, signal) => resolve(code ?? (signal ? 1 : 0))))
 
+  // While cdk is silent the stack is read every CHECK_MS, and said so every SILENCE_MS
+  let last_note = 0
+  const note = (text) => {
+    if (Date.now() - last_note < SILENCE_MS) return
+    last_note = Date.now()
+    console.error(`garnet-cdk: ${text}`)
+  }
+
   const watch = async () => {
     while (!settled) {
       await new Promise(r => setTimeout(r, CHECK_MS))
@@ -166,15 +177,14 @@ const run_cdk = async (cfn, command, args, rest, started, ref = { id: STACK_NAME
         stack = await describe(cfn, ref.id)
         if (stack && ref.id === STACK_NAME) ref.id = stack.StackId
       } catch (e) {
-        console.error(`garnet-cdk: could not read the stack status (${e.name}). Still waiting`)
+        note(`could not read the stack status (${e.name}). Still waiting`)
         continue
       }
       const result = outcome(command, stack, started)
       if (!result) {
-        console.error(`garnet-cdk: no output from cdk for ${Math.round((Date.now() - last_output) / 1000)}s. ` +
+        note(`no output from cdk for ${Math.round((Date.now() - last_output) / 1000)}s. ` +
           `CloudFormation reports ${stack ? stack.StackStatus : 'no stack yet'}, still waiting`)
         warned = false
-        last_output = Date.now()
         continue
       }
       settled = true

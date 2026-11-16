@@ -229,4 +229,33 @@ describe('watchdog region', () => {
   })
 })
 
+describe('watchdog while the CLI stays silent', () => {
+  let cli: any
+  beforeAll(() => {
+    process.env.GARNET_CDK_SILENCE_SECONDS = '3'
+    process.env.GARNET_CDK_CHECK_SECONDS = '1'
+    jest.resetModules()
+    cli = require('../scripts/garnet-cdk')
+  })
+  afterAll(() => {
+    delete process.env.GARNET_CDK_SILENCE_SECONDS
+    delete process.env.GARNET_CDK_CHECK_SECONDS
+  })
+  beforeEach(() => {
+    jest.spyOn(console, 'error').mockImplementation(() => undefined)
+    jest.spyOn(process.stdout, 'write').mockImplementation(() => true)
+  })
+  afterEach(() => jest.restoreAllMocks())
+
+  test('reads the stack at every check once silent, not once per silence period', async () => {
+    let looks = 0
+    const cfn = { send: async () => ({ Stacks: [{ StackId: 'arn:stack/Garnet/1', StackStatus: looks++ < 1 ? 'DELETE_IN_PROGRESS' : 'DELETE_COMPLETE' }] }) }
+    const hung = [process.execPath, ['-e', "console.log('deleting'); setInterval(() => {}, 1000)"]]
+    const t0 = Date.now()
+    await expect(cli.run_cdk(cfn, 'destroy', [], [], t0, { id: 'arn:stack/Garnet/1' }, hung)).resolves.toBe(0)
+    // Silent from about 0s: first look after 3s, the next one a check later, not 3s later
+    expect(Date.now() - t0).toBeLessThan(6500)
+  }, 30000)
+})
+
 export {}
