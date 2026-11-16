@@ -69,6 +69,7 @@ export class GarnetStack extends Stack {
     // Deleted before every nested stack, so a destroy releases all VPC functions at once
     new VpcLambdaRelease(this, 'VpcLambdaRelease', {
       vpc: garnet_common.vpc,
+      security_group: garnet_common.sg_lambda,
       releases: [garnet_api, garnet_iot_stack, garnet_ingestion_stack, garnet_privatesub, garnet_broker_stack,
         garnet_datalake, garnet_ops_stack, garnet_common]
     })

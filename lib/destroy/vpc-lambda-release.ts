@@ -1,5 +1,5 @@
 import { Aws, CustomResource, Duration, RemovalPolicy, Stack } from "aws-cdk-lib"
-import { IVpc } from "aws-cdk-lib/aws-ec2"
+import { ISecurityGroup, IVpc } from "aws-cdk-lib/aws-ec2"
 import { PolicyStatement } from "aws-cdk-lib/aws-iam"
 import { Architecture, Code, Function, Runtime } from "aws-cdk-lib/aws-lambda"
 import { LogGroup, RetentionDays } from "aws-cdk-lib/aws-logs"
@@ -8,6 +8,8 @@ import { Construct } from "constructs"
 
 export interface VpcLambdaReleaseProps {
   readonly vpc: IVpc
+  /** The security group every Garnet VPC function uses */
+  readonly security_group: ISecurityGroup
   /** Every construct holding a VPC function. They are deleted after this resource */
   readonly releases: Construct[]
 }
@@ -17,9 +19,11 @@ export interface VpcLambdaReleaseProps {
  *
  * Lambda releases a deleted VPC function's network interfaces about 19 minutes
  * later, and CloudFormation waits for it. Garnet's nested stacks are deleted one
- * after another, so those waits added up to most of a 71 minute destroy. This
- * resource depends on every stack with a VPC function, so CloudFormation deletes
- * it first. Its delete handler detaches all of them at once.
+ * after another, so those waits added up to most of a 71 minute destroy. A
+ * detached function's interfaces are released in under a minute, as long as the
+ * function's role still exists. This resource depends on every stack with a VPC
+ * function, so CloudFormation deletes it first. Its delete handler detaches all
+ * of them at once and waits until Lambda has released their interfaces.
  */
 export class VpcLambdaRelease extends Construct {
   constructor(scope: Construct, id: string, props: VpcLambdaReleaseProps) {
@@ -36,7 +40,7 @@ export class VpcLambdaRelease extends Construct {
       handler: 'index.handler',
       timeout: Duration.minutes(10),
       logGroup: log,
-      environment: { VPC_ID: props.vpc.vpcId, STACK_NAME: stack.stackName }
+      environment: { VPC_ID: props.vpc.vpcId, STACK_NAME: stack.stackName, SECURITY_GROUP_ID: props.security_group.securityGroupId }
     })
     fn.node.addDependency(log)
     fn.addToRolePolicy(new PolicyStatement({ actions: ['lambda:ListFunctions'], resources: ['*'] }))
@@ -49,6 +53,8 @@ export class VpcLambdaRelease extends Construct {
       ]
     }))
     fn.addToRolePolicy(new PolicyStatement({ actions: ['cloudformation:DescribeStacks'], resources: [Aws.STACK_ID] }))
+    // Describe calls cannot be scoped to a resource
+    fn.addToRolePolicy(new PolicyStatement({ actions: ['ec2:DescribeNetworkInterfaces'], resources: ['*'] }))
 
     const provider_log = new LogGroup(this, 'ProviderLogs', { retention: RetentionDays.ONE_MONTH, removalPolicy: RemovalPolicy.DESTROY })
     const provider = new Provider(this, 'Provider', {

@@ -1,0 +1,144 @@
+/**
+ * The sweep that deletes the network interfaces Lambda leaves in Garnet's
+ * security group once a detached function and its role are gone. Without it
+ * the group, and so the VPC, cannot be deleted.
+ */
+
+let stack_status: string
+let interfaces: { NetworkInterfaceId: string, Status: string, Description: string, groups: string[] }[]
+let deleted: string[]
+let ec2_failure: Error | undefined
+
+const command = (op: string) => class { op = op; constructor(public input: any) {} }
+
+jest.mock('@aws-sdk/client-cloudformation', () => ({
+  DescribeStacksCommand: command('DescribeStacks'),
+  CloudFormationClient: class { async send() { return { Stacks: [{ StackStatus: stack_status }] } } }
+}), { virtual: true })
+
+jest.mock('@aws-sdk/client-ec2', () => ({
+  DescribeNetworkInterfacesCommand: command('Describe'),
+  DeleteNetworkInterfaceCommand: command('Delete'),
+  EC2Client: class {
+    async send({ op, input }: any) {
+      if (ec2_failure) throw ec2_failure
+      if (op === 'Describe') {
+        const group = input.Filters.find((f: any) => f.Name === 'group-id').Values[0]
+        return { NetworkInterfaces: interfaces.filter(n => n.groups.includes(group)) }
+      }
+      deleted.push(input.NetworkInterfaceId)
+      interfaces = interfaces.filter(n => n.NetworkInterfaceId !== input.NetworkInterfaceId)
+      return {}
+    }
+  }
+}), { virtual: true })
+
+const handlers = () => {
+  jest.resetModules()
+  return require('../lib/destroy/lambda/eniSweep/index')
+}
+const eni = (id: string, Status: string, Description = `AWS Lambda VPC ENI-garnet-${id}`, groups = ['sg-lambda']) =>
+  ({ NetworkInterfaceId: id, Status, Description, groups })
+
+/** onEvent, then isComplete until done, as the provider does */
+const sweep = async (RequestType = 'Delete', rounds = 20) => {
+  const { onEvent, isComplete } = handlers()
+  const response = await onEvent({ RequestType, StackId: 'arn:stack/Garnet-CommonContructs' })
+  for (let i = 0; i < rounds; i++) {
+    const { IsComplete } = await isComplete({ RequestType, ...response })
+    if (IsComplete) return true
+  }
+  return false
+}
+
+beforeEach(() => {
+  jest.spyOn(console, 'log').mockImplementation(() => undefined)
+  process.env.SECURITY_GROUP_ID = 'sg-lambda'
+  delete process.env.DEADLINE_MS
+  stack_status = 'DELETE_IN_PROGRESS'
+  deleted = []
+  ec2_failure = undefined
+  interfaces = [
+    eni('eni-orphan-1', 'available'),
+    eni('eni-orphan-2', 'available'),
+    eni('eni-other-group', 'available', 'AWS Lambda VPC ENI-customer', ['sg-customer']),
+    eni('eni-not-lambda', 'available', 'Customer interface')
+  ]
+})
+afterEach(() => jest.restoreAllMocks())
+
+describe('Lambda network interface sweep', () => {
+  test('deletes the available Lambda interfaces in the Garnet group, and nothing else', async () => {
+    await expect(sweep()).resolves.toBe(true)
+    expect(deleted.sort()).toEqual(['eni-orphan-1', 'eni-orphan-2'])
+  })
+
+  test('waits while Lambda still holds an interface, then deletes it once released', async () => {
+    interfaces.push(eni('eni-held', 'in-use'))
+    const { onEvent, isComplete } = handlers()
+    const response = await onEvent({ RequestType: 'Delete', StackId: 'arn:stack' })
+    await expect(isComplete({ RequestType: 'Delete', ...response })).resolves.toEqual({ IsComplete: false })
+    expect(deleted).not.toContain('eni-held')
+    interfaces.find(n => n.NetworkInterfaceId === 'eni-held')!.Status = 'available'
+    await expect(isComplete({ RequestType: 'Delete', ...response })).resolves.toEqual({ IsComplete: false })
+    await expect(isComplete({ RequestType: 'Delete', ...response })).resolves.toEqual({ IsComplete: true })
+    expect(deleted).toContain('eni-held')
+  })
+
+  test.each(['UPDATE_IN_PROGRESS', 'UPDATE_ROLLBACK_IN_PROGRESS', 'ROLLBACK_IN_PROGRESS', 'UPDATE_COMPLETE_CLEANUP_IN_PROGRESS'])(
+    'deletes nothing when the stack is %s', async (status) => {
+      stack_status = status
+      await expect(sweep()).resolves.toBe(true)
+      expect(deleted).toEqual([])
+    })
+
+  test('does nothing on create or update', async () => {
+    await sweep('Create')
+    await sweep('Update')
+    expect(deleted).toEqual([])
+  })
+
+  test('past the deadline it lets the deletion carry on', async () => {
+    process.env.DEADLINE_MS = '0'
+    interfaces = [eni('eni-held', 'in-use')]
+    const { onEvent, isComplete } = handlers()
+    const response = await onEvent({ RequestType: 'Delete', StackId: 'arn:stack' })
+    await new Promise(r => setTimeout(r, 5))
+    await expect(isComplete({ RequestType: 'Delete', ...response })).resolves.toEqual({ IsComplete: true })
+  })
+
+  test('an EC2 failure never fails the stack deletion', async () => {
+    ec2_failure = Object.assign(new Error('denied'), { name: 'UnauthorizedOperation' })
+    await expect(sweep()).resolves.toBe(true)
+  })
+})
+
+describe('Lambda network interface sweep in the synthesized template', () => {
+  const { App } = require('aws-cdk-lib')
+  const { Template } = require('aws-cdk-lib/assertions')
+  const { GarnetStack } = require('../lib/garnet-stack')
+  const root = new GarnetStack(new App(), 'Garnet', { stackName: 'Garnet', env: { region: 'us-east-1', account: '111111111111' } })
+  const common = root.node.children.find((c: any) => c.node.id === 'CommonContructs')
+  const resources = Template.fromStack(common).toJSON().Resources as Record<string, any>
+  const group = Object.keys(resources).find(id => resources[id].Properties?.GroupName === 'garnet-lambda-sg')!
+  const sweep_id = Object.keys(resources).find(id => id.startsWith('LambdaEniSweep') && resources[id].Type === 'AWS::CloudFormation::CustomResource')!
+
+  test('is deleted before the shared Lambda security group', () => {
+    expect(resources[sweep_id].DependsOn).toContain(group)
+  })
+
+  test('reads the interfaces of that group', () => {
+    const fn = Object.values(resources).find(r => r.Properties?.FunctionName === 'garnet-utils-eni-sweep-check-lambda')
+    expect(fn.Properties.Environment.Variables.SECURITY_GROUP_ID).toEqual({ 'Fn::GetAtt': [group, 'GroupId'] })
+  })
+
+  test('can delete interfaces only in the Garnet VPC', () => {
+    const statements = Object.values(resources).filter(r => r.Type === 'AWS::IAM::Policy')
+      .flatMap(r => r.Properties.PolicyDocument.Statement)
+      .filter((s: any) => [].concat(s.Action).includes('ec2:DeleteNetworkInterface' as never))
+    expect(statements).toHaveLength(1)
+    expect(JSON.stringify(statements[0].Condition.ArnEquals['ec2:Vpc'])).toContain('Vpc')
+  })
+})
+
+export {}

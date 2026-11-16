@@ -6,6 +6,9 @@
 let stack_status: string
 let functions: { FunctionName: string, FunctionArn: string, VpcConfig?: any, tag?: string }[]
 let updated: string[]
+// How many Lambda interfaces each successive look at the group finds
+let held: number[]
+let looks: number
 
 const command = (op: string) => class { op = op; constructor(public input: any) {} }
 
@@ -30,6 +33,16 @@ jest.mock('@aws-sdk/client-lambda', () => ({
   }
 }), { virtual: true })
 
+jest.mock('@aws-sdk/client-ec2', () => ({
+  DescribeNetworkInterfacesCommand: command('Describe'),
+  EC2Client: class {
+    async send() {
+      const n = held[Math.min(looks++, held.length - 1)]
+      return { NetworkInterfaces: Array.from({ length: n }, (_, i) => ({ NetworkInterfaceId: `eni-${i}`, Description: 'AWS Lambda VPC ENI-garnet-api-version-lambda' })) }
+    }
+  }
+}), { virtual: true })
+
 const fn = (name: string, vpc: string | undefined, tag?: string) => ({
   FunctionName: name, FunctionArn: `arn:aws:lambda:us-east-1:111111111111:function:${name}`, tag,
   VpcConfig: vpc ? { VpcId: vpc, SubnetIds: ['subnet-1'], SecurityGroupIds: ['sg-1'] } : { VpcId: '', SubnetIds: [] }
@@ -43,9 +56,12 @@ const run = (RequestType: string) => {
 describe('VPC release on stack deletion', () => {
   beforeEach(() => {
     jest.spyOn(console, 'log').mockImplementation(() => undefined)
-    Object.assign(process.env, { VPC_ID: 'vpc-garnet', STACK_NAME: 'Garnet' })
+    Object.assign(process.env, { VPC_ID: 'vpc-garnet', STACK_NAME: 'Garnet', SECURITY_GROUP_ID: 'sg-lambda' })
+    delete process.env.WAIT_MS
     stack_status = 'DELETE_IN_PROGRESS'
     updated = []
+    held = [0]
+    looks = 0
     functions = [
       fn('garnet-api-version-lambda', 'vpc-garnet', 'Garnet-GarnetApi-1F8BKW5KFB6OG'),
       fn('garnet-ingestion-update-broker-lambda', 'vpc-garnet', 'Garnet-GarnetIngestion-10PDP36C6V9KZ'),
@@ -68,6 +84,23 @@ describe('VPC release on stack deletion', () => {
       await run('Delete')
       expect(updated).toEqual([])
     })
+
+  test('waits until Lambda has released the interfaces before the deletion moves on', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] })
+    held = [3, 3, 1, 0]
+    let done = false
+    const running = run('Delete').then(() => { done = true })
+    for (let i = 0; i < 10 && !done; i++) await jest.advanceTimersByTimeAsync(10000)
+    await running
+    jest.useRealTimers()
+    expect(looks).toBe(4)
+  })
+
+  test('gives up waiting at its deadline, and the sweep deletes what is left', async () => {
+    process.env.WAIT_MS = '0'
+    held = [3]
+    await expect(run('Delete')).resolves.toEqual({})
+  })
 
   test('does nothing on create or update', async () => {
     await run('Create')

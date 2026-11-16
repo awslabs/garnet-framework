@@ -6,6 +6,7 @@ import { Utils } from "./utils/utils-construct";
 import { SecurityGroup, Vpc } from "aws-cdk-lib/aws-ec2";
 import { Secret } from "aws-cdk-lib/aws-secretsmanager";
 import { CfnDeliveryStream } from "aws-cdk-lib/aws-kinesisfirehose";
+import { LambdaEniSweep } from "../../destroy/eni-sweep";
 
 
 export class GarnetCommon extends NestedStack {
@@ -37,13 +38,15 @@ export class GarnetCommon extends NestedStack {
     // One group for every Garnet function in the VPC. It lives here because this
     // stack is deleted last: a group cannot be deleted until Lambda has released
     // the network interfaces that use it, and here that wait overlaps the rest of
-    // the deletion instead of holding up each stack in turn
+    // the deletion instead of holding up each stack in turn. The sweep removes
+    // the interfaces Lambda could not delete once a function's role was gone
     this.sg_lambda = new SecurityGroup(this, 'SecurityGroupLambda', {
       vpc: this.vpc,
       securityGroupName: 'garnet-lambda-sg',
       description: 'Garnet functions in the VPC',
       allowAllOutbound: true
     })
+    new LambdaEniSweep(this, 'LambdaEniSweep', { vpc: this.vpc, security_group: this.sg_lambda })
     this.secret = secret_construct.secret 
     this.secret_api_jwt = secret_construct.secret_api_jwt
   }
