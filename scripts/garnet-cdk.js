@@ -8,14 +8,15 @@
  * CLI does not. This wrapper watches the CLI output. When the CLI has been
  * silent for a while, or prints that warning, it asks CloudFormation for the
  * stack status. If the stack has reached a final state, it stops the CLI and
- * exits with that result. Otherwise it keeps waiting.
+ * exits with that result. Otherwise it keeps waiting. A destroy that fails is
+ * tried once more, after printing why each resource could not be deleted.
  *
  * Usage: node scripts/garnet-cdk.js deploy|destroy [cdk options]
  */
 
 const { spawn } = require('child_process')
 const fs = require('fs')
-const { CloudFormationClient, DescribeStacksCommand } = require('@aws-sdk/client-cloudformation')
+const { CloudFormationClient, DescribeStacksCommand, DescribeStackEventsCommand } = require('@aws-sdk/client-cloudformation')
 const { RDSClient, DescribeDBClusterSnapshotsCommand } = require('@aws-sdk/client-rds')
 const { S3Client, HeadBucketCommand } = require('@aws-sdk/client-s3')
 
@@ -24,6 +25,7 @@ const SILENCE_MS = Number(process.env.GARNET_CDK_SILENCE_SECONDS || 300) * 1000
 const CHECK_MS = Number(process.env.GARNET_CDK_CHECK_SECONDS || 30) * 1000
 const HANG_WARNING = 'exceeded the configured'
 const DB_CLUSTER = 'garnet-aurora-cluster'
+const DESTROY_RETRIES = 1
 
 const DEPLOY_DONE = ['CREATE_COMPLETE', 'UPDATE_COMPLETE']
 const DEPLOY_FAILED = ['CREATE_FAILED', 'ROLLBACK_COMPLETE', 'ROLLBACK_FAILED', 'UPDATE_ROLLBACK_COMPLETE',
@@ -107,22 +109,8 @@ const report_kept = async (region, account, started) => {
     `\nTo have destroy delete it, set destroy_data: true in configuration.ts and deploy before destroying.`)
 }
 
-const main = async () => {
-  const [command, ...rest] = process.argv.slice(2)
-  if (!['deploy', 'destroy'].includes(command)) {
-    console.error('usage: node scripts/garnet-cdk.js deploy|destroy [cdk options]')
-    process.exit(2)
-  }
-  const profile = option(rest, '--profile')
-  if (profile) process.env.AWS_PROFILE = profile
-  const { Parameters } = loadParameters()
-  const cfn = new CloudFormationClient({ region: process.env.AWS_REGION || Parameters.aws_region })
-
-  const started = Date.now()
-  const before = await describe(cfn).catch(() => null)
-  const region = await cfn.config.region()
-  const account = before ? before.StackId.split(':')[4] : undefined
-  const args = [command, ...(command === 'destroy' && !rest.includes('--force') ? ['--force'] : []), ...rest]
+/** One run of the CLI, ended from the CloudFormation result if the CLI hangs. */
+const run_cdk = async (cfn, command, args, rest, started) => {
   const cdk = spawn('npx', ['cdk', ...args], { stdio: ['inherit', 'pipe', 'pipe'] })
   let last_output = Date.now()
   let warned = false
@@ -170,7 +158,62 @@ const main = async () => {
     }
   }
 
-  const code = (await Promise.race([exited.then(c => { settled = true; return c }), watch()])) ?? 1
+  return (await Promise.race([exited.then(c => { settled = true; return c }), watch()])) ?? 1
+}
+
+/** Why the resources that could not be deleted failed, nested stacks included. */
+const failures = async (cfn) => {
+  const found = []
+  const visit = async (stack_name, depth) => {
+    if (depth > 3) return
+    try {
+      const { StackEvents } = await cfn.send(new DescribeStackEventsCommand({ StackName: stack_name }))
+      const last = new Map()
+      for (const e of StackEvents || []) if (!last.has(e.LogicalResourceId)) last.set(e.LogicalResourceId, e)
+      for (const e of last.values()) {
+        if (e.ResourceStatus !== 'DELETE_FAILED') continue
+        if (e.ResourceType === 'AWS::CloudFormation::Stack' && e.PhysicalResourceId && e.PhysicalResourceId !== e.StackId) {
+          await visit(e.PhysicalResourceId, depth + 1)
+        } else if (e.ResourceType !== 'AWS::CloudFormation::Stack') {
+          found.push(`${e.LogicalResourceId} (${e.ResourceType}): ${e.ResourceStatusReason}`)
+        }
+      }
+    } catch (e) {
+      found.push(`could not read the events of ${stack_name} (${e.name})`)
+    }
+  }
+  await visit(STACK_NAME, 0)
+  return found.length ? found : ['no reason reported']
+}
+
+const main = async () => {
+  const [command, ...rest] = process.argv.slice(2)
+  if (!['deploy', 'destroy'].includes(command)) {
+    console.error('usage: node scripts/garnet-cdk.js deploy|destroy [cdk options]')
+    process.exit(2)
+  }
+  const profile = option(rest, '--profile')
+  if (profile) process.env.AWS_PROFILE = profile
+  const { Parameters } = loadParameters()
+  const cfn = new CloudFormationClient({ region: process.env.AWS_REGION || Parameters.aws_region })
+
+  const started = Date.now()
+  const before = await describe(cfn).catch(() => null)
+  const region = await cfn.config.region()
+  const account = before ? before.StackId.split(':')[4] : undefined
+  const args = [command, ...(command === 'destroy' && !rest.includes('--force') ? ['--force'] : []), ...rest]
+
+  let code = await run_cdk(cfn, command, args, rest, started)
+  // Some delete failures clear on a second try: a resource that was still being
+  // created when a deploy rolled back, or an internal error on the AWS side.
+  // CloudFormation retries only what is left
+  for (let attempt = 1; command === 'destroy' && code !== 0 && attempt <= DESTROY_RETRIES; attempt++) {
+    const stack = await describe(cfn).catch(() => undefined)
+    if (stack === null) { code = 0; break }
+    if (stack?.StackStatus !== 'DELETE_FAILED') break
+    console.error(`\ngarnet-cdk: the deletion failed:\n${(await failures(cfn)).map(f => `  - ${f}`).join('\n')}\nTrying again (${attempt}/${DESTROY_RETRIES}).`)
+    code = await run_cdk(cfn, command, args, rest, Date.now())
+  }
   if (command === 'destroy' && code === 0 && account) await report_kept(region, account, started)
   process.exit(code)
 }
@@ -186,4 +229,4 @@ if (require.main === module) {
   main().catch(e => { console.error(e); process.exit(1) })
 }
 
-module.exports = { outcome, report_kept }
+module.exports = { outcome, report_kept, failures }

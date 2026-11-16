@@ -14,6 +14,7 @@ const command = (op: string) => class { op = op; constructor(public input: any) 
 
 jest.mock('@aws-sdk/client-cloudformation', () => ({
   DescribeStacksCommand: command('DescribeStacks'),
+  DescribeStackEventsCommand: command('DescribeStackEvents'),
   CloudFormationClient: class { async send() { return { Stacks: [{ StackStatus: stack_status }] } } }
 }), { virtual: true })
 
@@ -128,6 +129,25 @@ describe('deploy and destroy watchdog', () => {
     ['destroy', stack('UPDATE_COMPLETE'), undefined]
   ])('%s with the stack %p ends as %p', (command, state, expected) => {
     expect(outcome(command, state, started)).toEqual(expected)
+  })
+
+  test('explains a failed deletion down to the nested resource that failed', async () => {
+    const { failures } = require('../scripts/garnet-cdk')
+    const root = 'arn:stack/Garnet', api = 'arn:stack/Garnet-GarnetApi-1'
+    const events: Record<string, any[]> = {
+      Garnet: [
+        { StackId: root, LogicalResourceId: 'GarnetApi', PhysicalResourceId: api, ResourceType: 'AWS::CloudFormation::Stack', ResourceStatus: 'DELETE_FAILED' },
+        { StackId: root, LogicalResourceId: 'Garnet', PhysicalResourceId: root, ResourceType: 'AWS::CloudFormation::Stack', ResourceStatus: 'DELETE_FAILED' }
+      ],
+      [api]: [
+        // Newest first: only the latest event of each resource counts
+        { StackId: api, LogicalResourceId: 'ApiVpcLink', ResourceType: 'AWS::ApiGatewayV2::VpcLink', ResourceStatus: 'DELETE_FAILED', ResourceStatusReason: 'InternalFailure' },
+        { StackId: api, LogicalResourceId: 'Logs', ResourceType: 'AWS::Logs::LogGroup', ResourceStatus: 'DELETE_COMPLETE' },
+        { StackId: api, LogicalResourceId: 'Logs', ResourceType: 'AWS::Logs::LogGroup', ResourceStatus: 'DELETE_FAILED', ResourceStatusReason: 'earlier' }
+      ]
+    }
+    const cfn = { send: async ({ input }: any) => ({ StackEvents: events[input.StackName] }) }
+    await expect(failures(cfn)).resolves.toEqual(['ApiVpcLink (AWS::ApiGatewayV2::VpcLink): InternalFailure'])
   })
 })
 
