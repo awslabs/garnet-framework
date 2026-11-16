@@ -1,4 +1,5 @@
-import { Aws, CfnOutput, Duration, Names, Token } from "aws-cdk-lib"
+import { Aws, CfnOutput, Duration, Names, RemovalPolicy, Token } from "aws-cdk-lib"
+import { Parameters } from "../../../../configuration"
 import { SecurityGroup, SubnetType, Vpc, Port } from "aws-cdk-lib/aws-ec2"
 import { AuroraPostgresEngineVersion, CaCertificate, CfnDBProxyEndpoint, ClusterInstance, Credentials, DatabaseCluster, DatabaseClusterEngine, DatabaseProxy, ParameterGroup, ProxyTarget } from "aws-cdk-lib/aws-rds"
 import { Secret } from "aws-cdk-lib/aws-secretsmanager"
@@ -71,7 +72,9 @@ export class GarnetScorpioDatabase extends Construct{
             // })], 
             serverlessV2MinCapacity: deployment_params.aurora_min_capacity!,
             serverlessV2MaxCapacity: deployment_params.aurora_max_capacity!,
-            storageType: deployment_params.aurora_storage_type!
+            storageType: deployment_params.aurora_storage_type!,
+            // A final snapshot is kept on destroy unless the deployment set destroy_data
+            removalPolicy: Parameters.destroy_data === true ? RemovalPolicy.DESTROY : RemovalPolicy.SNAPSHOT
         })
 
         // ROLE FOR PROXY

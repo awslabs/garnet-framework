@@ -40,11 +40,18 @@ export class GarnetBucket extends Construct {
             environment: {
               BUCKET_NAME: garnet_bucket,
               BUCKET_ATHENA_NAME: garnet_bucket_athena,
-              ACCOUNT_ID: Aws.ACCOUNT_ID
+              ACCOUNT_ID: Aws.ACCOUNT_ID,
+              PURGE_ON_DELETE: String(Parameters.destroy_data === true)
             }
       })
 
       lambda_bucket.node.addDependency(lambda_bucket_logs)
+
+      // Lets the delete handler tell a stack deletion from a replacement or rollback
+      lambda_bucket.addToRolePolicy(new PolicyStatement({
+          actions: ["cloudformation:DescribeStacks"],
+          resources: [Aws.STACK_ID]
+      }))
 
       lambda_bucket.addToRolePolicy(new PolicyStatement({
           actions: [
@@ -77,11 +84,24 @@ export class GarnetBucket extends Construct {
             environment: {
               BUCKET_NAME: garnet_bucket,
               BUCKET_ATHENA_NAME: garnet_bucket_athena,
-              ACCOUNT_ID: Aws.ACCOUNT_ID
+              ACCOUNT_ID: Aws.ACCOUNT_ID,
+              PURGE_ON_DELETE: String(Parameters.destroy_data === true)
             }
       })
 
       lambda_bucket_check.node.addDependency(lambda_bucket_check_logs)
+
+      // Only a deployment with destroy_data can delete the data lake
+      if (Parameters.destroy_data === true) {
+        lambda_bucket_check.addToRolePolicy(new PolicyStatement({
+            actions: ["s3:ListBucketVersions", "s3:DeleteBucket", "s3:PutLifecycleConfiguration"],
+            resources: garnet_bucket_arns
+        }))
+        lambda_bucket_check.addToRolePolicy(new PolicyStatement({
+            actions: ["s3:DeleteObject", "s3:DeleteObjectVersion"],
+            resources: garnet_bucket_arns.map(arn => `${arn}/*`)
+        }))
+      }
 
       lambda_bucket_check.addToRolePolicy(new PolicyStatement({
           actions: [
@@ -102,6 +122,9 @@ export class GarnetBucket extends Construct {
       const bucket_provider = new Provider(this, 'CustomBucketProvider', {
         onEventHandler: lambda_bucket,
         isCompleteHandler: lambda_bucket_check,
+        // Longer than the purge deadline in the completion handler, so a large
+        // data lake never fails the stack deletion
+        totalTimeout: Duration.hours(1),
         providerFunctionName:  garnet_nomenclature.garnet_utils_bucket_provider,
         logGroup: bucket_provider_log
       }) 

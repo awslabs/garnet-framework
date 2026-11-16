@@ -1,0 +1,191 @@
+/**
+ * What a stack deletion does with Garnet's data. By default it is kept. With
+ * destroy_data the custom resources delete it, but only when the stack itself
+ * is being deleted: CloudFormation also sends Delete when it replaces a custom
+ * resource or rolls back an update, and those must never remove data.
+ */
+
+let stack_status: string
+let buckets: Record<string, string[]>
+let lifecycle: string[]
+let athena_calls: string[]
+let glue_calls: string[]
+let s3_failure: Error | undefined
+
+const command = (op: string) => class { op = op; constructor(public input: any) {} }
+
+jest.mock('@aws-sdk/client-cloudformation', () => ({
+  DescribeStacksCommand: command('DescribeStacks'),
+  CloudFormationClient: class { async send() { return { Stacks: [{ StackStatus: stack_status }] } } }
+}), { virtual: true })
+
+jest.mock('@aws-sdk/client-s3', () => ({
+  ...Object.fromEntries(['HeadBucket', 'ListObjectVersions', 'DeleteObjects', 'DeleteBucket', 'PutBucketLifecycleConfiguration',
+    'CreateBucket', 'PutBucketMetricsConfiguration', 'PutBucketEncryption', 'PutPublicAccessBlock']
+    .map(op => [`${op}Command`, command(op)])),
+  S3Client: class {
+    async send({ op, input }: any) {
+      if (s3_failure) throw s3_failure
+      const objects = buckets[input.Bucket]
+      if (op === 'HeadBucket') {
+        if (!objects) throw Object.assign(new Error('NotFound'), { $metadata: { httpStatusCode: 404 } })
+        return {}
+      }
+      if (op === 'ListObjectVersions') return { Versions: objects.slice(0, input.MaxKeys).map(Key => ({ Key, VersionId: 'v' })) }
+      if (op === 'DeleteObjects') {
+        const keys = input.Delete.Objects.map((o: any) => o.Key)
+        buckets[input.Bucket] = objects.filter(k => !keys.includes(k))
+        return {}
+      }
+      if (op === 'DeleteBucket') {
+        if (objects.length) throw new Error('BucketNotEmpty')
+        delete buckets[input.Bucket]
+        return {}
+      }
+      if (op === 'PutBucketLifecycleConfiguration') { lifecycle.push(input.Bucket); return {} }
+      return {}
+    }
+  }
+}), { virtual: true })
+
+jest.mock('@aws-sdk/client-athena', () => ({
+  ...Object.fromEntries(['CreateWorkGroup', 'UpdateWorkGroup', 'DeleteWorkGroup'].map(op => [`${op}Command`, command(op)])),
+  AthenaClient: class { async send({ op }: any) { athena_calls.push(op); return {} } }
+}), { virtual: true })
+
+jest.mock('@aws-sdk/client-glue', () => ({
+  ...Object.fromEntries(['CreateDatabase', 'DeleteDatabase'].map(op => [`${op}Command`, command(op)])),
+  GlueClient: class { async send({ op }: any) { glue_calls.push(op); return {} } }
+}), { virtual: true })
+
+const LAKE = 'garnet-datalake-us-east-1-111111111111'
+const ATHENA = `${LAKE}-athena-results`
+const lambda = (dir: string) => {
+  jest.resetModules()
+  return require(`../lib/stacks/garnet-lake/${dir}/index`).handler
+}
+const on_event = (event: any) => lambda('bucket/lambda/bucketCreate')(event)
+const is_complete = (event: any) => lambda('bucket/lambda/bucketCheck')(event)
+const athena = (event: any) => lambda('athena/lambda/athena')(event)
+
+/** What the custom resource provider does on Delete: onEvent, then isComplete until done. */
+const delete_buckets = async () => {
+  const response = await on_event({ RequestType: 'Delete', StackId: 'arn:stack' })
+  for (let i = 0; i < 50; i++) {
+    const { IsComplete } = await is_complete({ RequestType: 'Delete', ...response })
+    if (IsComplete) return
+  }
+  throw new Error('never completed')
+}
+
+beforeEach(() => {
+  jest.spyOn(console, 'log').mockImplementation(() => undefined)
+  jest.spyOn(console, 'error').mockImplementation(() => undefined)
+  Object.assign(process.env, { BUCKET_NAME: LAKE, BUCKET_ATHENA_NAME: ATHENA, BUCKET_NAME_ATHENA: ATHENA,
+    ACCOUNT_ID: '111111111111', CATALOG_ID: '111111111111', GLUEDB_NAME: 'garnetdb', PURGE_ON_DELETE: 'true' })
+  delete process.env.PURGE_DEADLINE_MS
+  stack_status = 'DELETE_IN_PROGRESS'
+  buckets = { [LAKE]: Array.from({ length: 2500 }, (_, i) => `type=Thing/${i}`), [ATHENA]: ['q1.csv'] }
+  lifecycle = []
+  athena_calls = []
+  glue_calls = []
+  s3_failure = undefined
+})
+
+afterEach(() => jest.restoreAllMocks())
+
+describe('data lake buckets on stack deletion', () => {
+  test('are kept by default', async () => {
+    process.env.PURGE_ON_DELETE = 'false'
+    await delete_buckets()
+    expect(buckets[LAKE]).toHaveLength(2500)
+    expect(buckets[ATHENA]).toHaveLength(1)
+  })
+
+  test.each(['UPDATE_IN_PROGRESS', 'UPDATE_ROLLBACK_IN_PROGRESS', 'ROLLBACK_IN_PROGRESS', 'UPDATE_COMPLETE_CLEANUP_IN_PROGRESS'])(
+    'are kept with destroy_data when the stack is %s (a replacement or rollback, not a deletion)', async (status) => {
+      stack_status = status
+      await delete_buckets()
+      expect(buckets[LAKE]).toHaveLength(2500)
+    })
+
+  test('are emptied, every version included, and deleted with destroy_data', async () => {
+    await delete_buckets()
+    expect(buckets).toEqual({})
+  })
+
+  test('past the deadline, S3 is left to expire them and the deletion still completes', async () => {
+    process.env.PURGE_DEADLINE_MS = '0'
+    const response = await on_event({ RequestType: 'Delete', StackId: 'arn:stack' })
+    await new Promise(r => setTimeout(r, 5))
+    await expect(is_complete({ RequestType: 'Delete', ...response })).resolves.toEqual({ IsComplete: true })
+    expect(lifecycle.sort()).toEqual([ATHENA, LAKE].sort())
+  })
+
+  test('a failing purge never fails the stack deletion', async () => {
+    const response = await on_event({ RequestType: 'Delete', StackId: 'arn:stack' })
+    s3_failure = new Error('AccessDenied')
+    await expect(is_complete({ RequestType: 'Delete', ...response })).resolves.toEqual({ IsComplete: true })
+  })
+})
+
+describe('Athena workgroup and Glue database on stack deletion', () => {
+  test('are kept by default', async () => {
+    process.env.PURGE_ON_DELETE = 'false'
+    await athena({ RequestType: 'Delete', StackId: 'arn:stack' })
+    expect([...athena_calls, ...glue_calls]).toEqual([])
+  })
+
+  test('are kept with destroy_data when the stack is not being deleted', async () => {
+    stack_status = 'UPDATE_IN_PROGRESS'
+    await athena({ RequestType: 'Delete', StackId: 'arn:stack' })
+    expect([...athena_calls, ...glue_calls]).toEqual([])
+  })
+
+  test('are deleted with destroy_data', async () => {
+    await expect(athena({ RequestType: 'Delete', StackId: 'arn:stack' })).resolves.toBe(true)
+    expect(athena_calls).toEqual(['DeleteWorkGroup'])
+    expect(glue_calls).toEqual(['DeleteDatabase'])
+  })
+})
+
+export {}
+
+// The template decides what CloudFormation may delete, so check it as synthesized
+describe('destroy_data in the synthesized template', () => {
+  const synth = (destroy_data: boolean) => {
+    jest.resetModules()
+    const real = jest.requireActual<any>('../configuration')
+    jest.doMock(require.resolve('../configuration'), () => ({ Parameters: { ...real.Parameters, destroy_data } }))
+    const { App, Stack } = require('aws-cdk-lib')
+    const { Template } = require('aws-cdk-lib/assertions')
+    const { Vpc, SubnetType } = require('aws-cdk-lib/aws-ec2')
+    const { GarnetLake } = require('../lib/stacks/garnet-lake/garnet-lake-stack')
+    const { GarnetScorpioDatabase } = require('../lib/stacks/garnet-scorpio/database/database-construct')
+    const stack = new Stack(new App(), 'Test', { env: { region: 'us-east-1', account: '111111111111' } })
+    const lake = new GarnetLake(stack, 'GarnetLake', {})
+    new GarnetScorpioDatabase(stack, 'Database', { vpc: new Vpc(stack, 'Vpc', { maxAzs: 2, subnetConfiguration: [
+      { name: 'public', subnetType: SubnetType.PUBLIC }, { name: 'isolated', subnetType: SubnetType.PRIVATE_ISOLATED }] }),
+      secret_arn: 'arn:aws:secretsmanager:us-east-1:111111111111:secret:garnet-abc123' })
+    // The lake is a nested stack with its own template
+    return { ...Template.fromStack(stack).toJSON().Resources, ...Template.fromStack(lake).toJSON().Resources } as Record<string, any>
+  }
+  const actions = (resources: Record<string, any>) => Object.values(resources)
+    .filter(r => r.Type === 'AWS::IAM::Policy')
+    .flatMap(r => r.Properties.PolicyDocument.Statement.flatMap((s: any) => [].concat(s.Action)))
+  const cluster = (resources: Record<string, any>) => Object.values(resources).find(r => r.Type === 'AWS::RDS::DBCluster')
+
+  afterEach(() => jest.resetModules())
+
+  test('by default, Aurora keeps a final snapshot and no role can delete the data', () => {
+    const resources = synth(false)
+    expect(cluster(resources).DeletionPolicy).toBe('Snapshot')
+    expect(actions(resources).filter((a: string) => /^s3:Delete|athena:DeleteWorkGroup|glue:Delete/.test(a))).toEqual([])
+  })
+
+  test('with destroy_data, Aurora is deleted without a snapshot and the purge can run', () => {
+    const resources = synth(true)
+    expect(cluster(resources).DeletionPolicy).toBe('Delete')
+    expect(actions(resources)).toEqual(expect.arrayContaining(['s3:DeleteBucket', 's3:DeleteObjectVersion', 'athena:DeleteWorkGroup', 'glue:DeleteDatabase']))
+  })
+})

@@ -47,5 +47,16 @@ export const Parameters = {
     deployment_test_listener_port: 8080,
 
     // API Authorization
-    authorization: true
+    authorization: true,
+
+    /**
+     * What `cdk destroy` does with Garnet's data.
+     * - false (default): the data is kept. That is the data lake and Athena
+     *   results buckets, the Athena workgroup, the Glue database and a final
+     *   snapshot of the Aurora cluster. The snapshot is billed until you delete it.
+     * - true: destroy deletes all of it, with no snapshot. Use for test and
+     *   temporary environments. Deleted data cannot be recovered.
+     * It takes effect at deploy time: deploy after changing it, then destroy.
+     */
+    destroy_data: false
 }
