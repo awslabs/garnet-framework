@@ -37,10 +37,14 @@ const option = (args, name) => {
   return args[i].includes('=') ? args[i].split('=').slice(1).join('=') : args[i + 1]
 }
 
-/** The stack as CloudFormation sees it now, or null when it does not exist. */
-const describe = async (cfn) => {
+/**
+ * The stack as CloudFormation sees it now, or null when there is no stack by
+ * that name. Looked up by id once known: CloudFormation then keeps answering
+ * after the deletion, with DELETE_COMPLETE.
+ */
+const describe = async (cfn, id = STACK_NAME) => {
   try {
-    const { Stacks } = await cfn.send(new DescribeStacksCommand({ StackName: STACK_NAME }))
+    const { Stacks } = await cfn.send(new DescribeStacksCommand({ StackName: id }))
     return Stacks[0]
   } catch (e) {
     if (/does not exist/.test(e.message)) return null
@@ -55,7 +59,11 @@ const describe = async (cfn) => {
  */
 const outcome = (command, stack, started) => {
   if (command === 'destroy') {
-    if (!stack) return { ok: true, status: 'deleted' }
+    // Only CloudFormation reporting DELETE_COMPLETE proves the deletion. Not
+    // finding the stack proves nothing: it can also be in another region or
+    // account than the one asked
+    if (!stack) return undefined
+    if (stack.StackStatus === 'DELETE_COMPLETE') return { ok: true, status: stack.StackStatus }
     if (stack.StackStatus === 'DELETE_FAILED') return { ok: false, status: stack.StackStatus }
     return undefined
   }
@@ -131,7 +139,7 @@ const stop = async (cdk, exited) => {
 }
 
 /** One run of the CLI, ended from the CloudFormation result if the CLI hangs. */
-const run_cdk = async (cfn, command, args, rest, started, command_line = cdk_command(args)) => {
+const run_cdk = async (cfn, command, args, rest, started, ref = { id: STACK_NAME }, command_line = cdk_command(args)) => {
   const cdk = spawn(...command_line, { stdio: ['inherit', 'pipe', 'pipe'] })
   let last_output = Date.now()
   let warned = false
@@ -155,7 +163,8 @@ const run_cdk = async (cfn, command, args, rest, started, command_line = cdk_com
       if (!warned && Date.now() - last_output < SILENCE_MS) continue
       let stack
       try {
-        stack = await describe(cfn)
+        stack = await describe(cfn, ref.id)
+        if (stack && ref.id === STACK_NAME) ref.id = stack.StackId
       } catch (e) {
         console.error(`garnet-cdk: could not read the stack status (${e.name}). Still waiting`)
         continue
@@ -185,7 +194,7 @@ const run_cdk = async (cfn, command, args, rest, started, command_line = cdk_com
 }
 
 /** Why the resources that could not be deleted failed, nested stacks included. */
-const failures = async (cfn) => {
+const failures = async (cfn, id = STACK_NAME) => {
   const found = []
   const visit = async (stack_name, depth) => {
     if (depth > 3) return
@@ -205,7 +214,7 @@ const failures = async (cfn) => {
       found.push(`could not read the events of ${stack_name} (${e.name})`)
     }
   }
-  await visit(STACK_NAME, 0)
+  await visit(id, 0)
   return found.length ? found : ['no reason reported']
 }
 
@@ -218,27 +227,43 @@ const main = async () => {
   const profile = option(rest, '--profile')
   if (profile) process.env.AWS_PROFILE = profile
   const { Parameters } = loadParameters()
-  const cfn = new CloudFormationClient({ region: process.env.AWS_REGION || Parameters.aws_region })
+  const watched = watch_region(Parameters.aws_region, process.env)
+  if (watched.note) console.error(`garnet-cdk: ${watched.note}`)
+  const cfn = new CloudFormationClient(watched.region ? { region: watched.region } : {})
 
   const started = Date.now()
   const before = await describe(cfn).catch(() => null)
   const region = await cfn.config.region()
   const account = before ? before.StackId.split(':')[4] : undefined
+  const ref = { id: before ? before.StackId : STACK_NAME }
+  if (command === 'destroy' && !before) console.error(`garnet-cdk: no stack named ${STACK_NAME} in ${region}. cdk decides how this ends`)
   const args = [command, ...(command === 'destroy' && !rest.includes('--force') ? ['--force'] : []), ...rest]
 
-  let code = await run_cdk(cfn, command, args, rest, started)
+  let code = await run_cdk(cfn, command, args, rest, started, ref)
   // Some delete failures clear on a second try: a resource that was still being
   // created when a deploy rolled back, or an internal error on the AWS side.
   // CloudFormation retries only what is left
   for (let attempt = 1; command === 'destroy' && code !== 0 && attempt <= DESTROY_RETRIES; attempt++) {
-    const stack = await describe(cfn).catch(() => undefined)
-    if (stack === null) { code = 0; break }
+    const stack = await describe(cfn, ref.id).catch(() => undefined)
+    if (stack?.StackStatus === 'DELETE_COMPLETE') { code = 0; break }
     if (stack?.StackStatus !== 'DELETE_FAILED') break
-    console.error(`\ngarnet-cdk: the deletion failed:\n${(await failures(cfn)).map(f => `  - ${f}`).join('\n')}\nTrying again (${attempt}/${DESTROY_RETRIES}).`)
-    code = await run_cdk(cfn, command, args, rest, Date.now())
+    console.error(`\ngarnet-cdk: the deletion failed:\n${(await failures(cfn, ref.id)).map(f => `  - ${f}`).join('\n')}\nTrying again (${attempt}/${DESTROY_RETRIES}).`)
+    code = await run_cdk(cfn, command, args, rest, Date.now(), ref)
   }
   if (command === 'destroy' && code === 0 && account) await report_kept(region, account, started)
   process.exit(code)
+}
+
+/**
+ * The region to watch: the one the CDK app deploys to, which bin/garnet.ts
+ * takes from configuration.ts and nothing else. AWS_REGION does not move the
+ * stack, so watching it would watch the wrong place.
+ */
+const watch_region = (configured, env) => {
+  const from_env = env.AWS_REGION || env.AWS_DEFAULT_REGION
+  if (!configured) return { region: from_env, note: `could not read aws_region from configuration.ts, watching ${from_env || 'the default region'}` }
+  if (from_env && from_env !== configured) return { region: configured, note: `AWS_REGION is ${from_env}, but Garnet deploys to ${configured} (configuration.ts). Watching ${configured}` }
+  return { region: configured }
 }
 
 // configuration.ts is TypeScript. The region is all this script needs from it
@@ -252,4 +277,4 @@ if (require.main === module) {
   main().catch(e => { console.error(e); process.exit(1) })
 }
 
-module.exports = { outcome, report_kept, failures, run_cdk, stop }
+module.exports = { outcome, report_kept, failures, run_cdk, stop, watch_region }

@@ -123,7 +123,9 @@ describe('deploy and destroy watchdog', () => {
     // A final state from an earlier run must not end this one
     ['deploy', stack('UPDATE_COMPLETE', '2026-11-16T09:00:00Z'), undefined],
     ['deploy', null, undefined],
-    ['destroy', null, { ok: true, status: 'deleted' }],
+    // Not finding the stack is not proof it was deleted: it may be in another region
+    ['destroy', null, undefined],
+    ['destroy', stack('DELETE_COMPLETE'), { ok: true, status: 'DELETE_COMPLETE' }],
     ['destroy', stack('DELETE_IN_PROGRESS'), undefined],
     ['destroy', stack('DELETE_FAILED'), { ok: false, status: 'DELETE_FAILED' }],
     ['destroy', stack('UPDATE_COMPLETE'), undefined]
@@ -179,11 +181,11 @@ describe('watchdog with a CLI that hangs', () => {
   test('ends with the CloudFormation result once the stack is gone, and the CLI is gone too', async () => {
     let looks = 0
     // Still deleting at the first look, deleted at the second
-    const cfn = { send: async () => {
-      if (looks++ === 0) return { Stacks: [{ StackStatus: 'DELETE_IN_PROGRESS' }] }
-      throw new Error('Stack with id Garnet does not exist')
+    const cfn = { send: async ({ input }: any) => {
+      expect(input.StackName).toBe('arn:stack/Garnet/1')
+      return { Stacks: [{ StackId: 'arn:stack/Garnet/1', StackStatus: looks++ === 0 ? 'DELETE_IN_PROGRESS' : 'DELETE_COMPLETE' }] }
     } }
-    await expect(cli.run_cdk(cfn, 'destroy', [], [], Date.now(), hung)).resolves.toBe(0)
+    await expect(cli.run_cdk(cfn, 'destroy', [], [], Date.now(), { id: 'arn:stack/Garnet/1' }, hung)).resolves.toBe(0)
     expect(looks).toBeGreaterThanOrEqual(2)
     // Gone when the wrapper is done, not some time later: the wrapper exits right after
     expect(alive(hung_pid())).toBe(false)
@@ -191,7 +193,14 @@ describe('watchdog with a CLI that hangs', () => {
 
   test('a deploy that CloudFormation reports complete ends as a success, not as the killed CLI', async () => {
     const cfn = { send: async () => ({ Stacks: [{ StackStatus: 'UPDATE_COMPLETE', LastUpdatedTime: new Date().toISOString(), Outputs: [] }] }) }
-    await expect(cli.run_cdk(cfn, 'deploy', [], [], Date.now() - 1000, hung)).resolves.toBe(0)
+    await expect(cli.run_cdk(cfn, 'deploy', [], [], Date.now() - 1000, { id: 'Garnet' }, hung)).resolves.toBe(0)
+  }, 30000)
+
+  test('a stack it cannot find never ends the CLI: cdk decides', async () => {
+    // As when the stack is in another region than the one asked
+    const cfn = { send: async () => { throw new Error('Stack with id Garnet does not exist') } }
+    const slow = [process.execPath, ['-e', "console.log('deleting'); setTimeout(() => process.exit(7), 3500)"]]
+    await expect(cli.run_cdk(cfn, 'destroy', [], [], Date.now(), { id: 'Garnet' }, slow)).resolves.toBe(7)
   }, 30000)
 
   test('stop ends a stopped process', async () => {
@@ -202,6 +211,22 @@ describe('watchdog with a CLI that hangs', () => {
     await cli.stop(child, exited)
     expect(alive(child.pid)).toBe(false)
   }, 30000)
+})
+
+describe('watchdog region', () => {
+  const { watch_region } = require('../scripts/garnet-cdk')
+  test.each([
+    ['ca-central-1', {}, 'ca-central-1'],
+    // The app deploys to configuration.ts whatever AWS_REGION says
+    ['ca-central-1', { AWS_REGION: 'us-west-2' }, 'ca-central-1'],
+    ['ca-central-1', { AWS_DEFAULT_REGION: 'us-west-2' }, 'ca-central-1'],
+    [undefined, { AWS_REGION: 'us-west-2' }, 'us-west-2']
+  ])('configured %p with %p watches %p', (configured, env, expected) => {
+    expect(watch_region(configured, env).region).toBe(expected)
+  })
+  test('says so when AWS_REGION differs from the configured region', () => {
+    expect(watch_region('ca-central-1', { AWS_REGION: 'us-west-2' }).note).toMatch(/AWS_REGION is us-west-2.*Watching ca-central-1/)
+  })
 })
 
 export {}
