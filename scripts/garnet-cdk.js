@@ -109,9 +109,21 @@ const report_kept = async (region, account, started) => {
     `\nTo have destroy delete it, set destroy_data: true in configuration.ts and deploy before destroying.`)
 }
 
+/**
+ * The project's own CDK CLI, run directly by this node. Through npx the CLI
+ * would be a grandchild: stopping npx leaves a hung CLI running.
+ */
+const cdk_command = (args) => {
+  try {
+    return [process.execPath, [require.resolve('aws-cdk/bin/cdk', { paths: [process.cwd()] }), ...args]]
+  } catch {
+    return ['npx', ['cdk', ...args]]
+  }
+}
+
 /** One run of the CLI, ended from the CloudFormation result if the CLI hangs. */
 const run_cdk = async (cfn, command, args, rest, started) => {
-  const cdk = spawn('npx', ['cdk', ...args], { stdio: ['inherit', 'pipe', 'pipe'] })
+  const cdk = spawn(...cdk_command(args), { stdio: ['inherit', 'pipe', 'pipe'] })
   let last_output = Date.now()
   let warned = false
   const relay = (target) => (chunk) => {
