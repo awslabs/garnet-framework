@@ -7,7 +7,7 @@
 
 let stack_status: string
 let buckets: Record<string, string[]>
-let lifecycle: string[]
+let lifecycle: Record<string, any[]>
 let athena_calls: string[]
 let glue_calls: string[]
 let s3_failure: Error | undefined
@@ -42,7 +42,7 @@ jest.mock('@aws-sdk/client-s3', () => ({
         delete buckets[input.Bucket]
         return {}
       }
-      if (op === 'PutBucketLifecycleConfiguration') { lifecycle.push(input.Bucket); return {} }
+      if (op === 'PutBucketLifecycleConfiguration') { lifecycle[input.Bucket] = input.LifecycleConfiguration.Rules; return {} }
       return {}
     }
   }
@@ -86,7 +86,7 @@ beforeEach(() => {
   delete process.env.PURGE_DEADLINE_MS
   stack_status = 'DELETE_IN_PROGRESS'
   buckets = { [LAKE]: Array.from({ length: 2500 }, (_, i) => `type=Thing/${i}`), [ATHENA]: ['q1.csv'] }
-  lifecycle = []
+  lifecycle = {}
   athena_calls = []
   glue_calls = []
   s3_failure = undefined
@@ -119,7 +119,14 @@ describe('data lake buckets on stack deletion', () => {
     const response = await on_event({ RequestType: 'Delete', StackId: 'arn:stack' })
     await new Promise(r => setTimeout(r, 5))
     await expect(is_complete({ RequestType: 'Delete', ...response })).resolves.toEqual({ IsComplete: true })
-    expect(lifecycle.sort()).toEqual([ATHENA, LAKE].sort())
+    expect(Object.keys(lifecycle).sort()).toEqual([ATHENA, LAKE].sort())
+    // Versions, then the delete markers left once no version is behind them:
+    // S3 refuses ExpiredObjectDeleteMarker in the rule that sets Days
+    expect(lifecycle[LAKE]).toEqual([
+      { ID: 'garnet-destroy-data', Status: 'Enabled', Filter: { Prefix: '' }, Expiration: { Days: 1 },
+        NoncurrentVersionExpiration: { NoncurrentDays: 1 }, AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 } },
+      { ID: 'garnet-destroy-data-markers', Status: 'Enabled', Filter: { Prefix: '' }, Expiration: { ExpiredObjectDeleteMarker: true } }
+    ])
   })
 
   test('a failing purge never fails the stack deletion', async () => {
