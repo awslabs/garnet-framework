@@ -121,9 +121,18 @@ const cdk_command = (args) => {
   }
 }
 
+/** Ends the CLI and waits until it is gone. SIGKILL also ends a process that ignores SIGTERM or is stopped. */
+const stop = async (cdk, exited) => {
+  const gone = (ms) => Promise.race([exited.then(() => true), new Promise(r => setTimeout(() => r(false), ms).unref())])
+  cdk.kill('SIGTERM')
+  if (await gone(5000)) return
+  cdk.kill('SIGKILL')
+  if (!(await gone(5000))) console.error(`garnet-cdk: cdk (pid ${cdk.pid}) did not exit`)
+}
+
 /** One run of the CLI, ended from the CloudFormation result if the CLI hangs. */
-const run_cdk = async (cfn, command, args, rest, started) => {
-  const cdk = spawn(...cdk_command(args), { stdio: ['inherit', 'pipe', 'pipe'] })
+const run_cdk = async (cfn, command, args, rest, started, command_line = cdk_command(args)) => {
+  const cdk = spawn(...command_line, { stdio: ['inherit', 'pipe', 'pipe'] })
   let last_output = Date.now()
   let warned = false
   const relay = (target) => (chunk) => {
@@ -135,6 +144,8 @@ const run_cdk = async (cfn, command, args, rest, started) => {
   cdk.stderr.on('data', relay(process.stderr))
 
   let settled = false
+  // Set when the watchdog ends the CLI: the CLI's exit code then means nothing
+  let verdict
   const exited = new Promise(resolve => cdk.on('exit', (code, signal) => resolve(code ?? (signal ? 1 : 0))))
 
   const watch = async () => {
@@ -164,13 +175,13 @@ const run_cdk = async (cfn, command, args, rest, started) => {
         const outputs_file = option(rest, '--outputs-file')
         if (outputs_file) write_outputs(outputs_file, stack)
       }
-      cdk.kill('SIGTERM')
-      setTimeout(() => cdk.kill('SIGKILL'), 5000).unref()
-      return result.ok ? 0 : 1
+      verdict = result.ok ? 0 : 1
+      await stop(cdk, exited)
+      return verdict
     }
   }
 
-  return (await Promise.race([exited.then(c => { settled = true; return c }), watch()])) ?? 1
+  return (await Promise.race([exited.then(c => { settled = true; return verdict ?? c }), watch()])) ?? 1
 }
 
 /** Why the resources that could not be deleted failed, nested stacks included. */
@@ -241,4 +252,4 @@ if (require.main === module) {
   main().catch(e => { console.error(e); process.exit(1) })
 }
 
-module.exports = { outcome, report_kept, failures }
+module.exports = { outcome, report_kept, failures, run_cdk, stop }

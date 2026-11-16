@@ -151,4 +151,57 @@ describe('deploy and destroy watchdog', () => {
   })
 })
 
+describe('watchdog with a CLI that hangs', () => {
+  // A CLI that prints, then never answers again and ignores SIGTERM, as a CLI
+  // stuck on a request does not always die on SIGTERM either
+  const pid_file = `${require('os').tmpdir()}/garnet-cdk-hung-${process.pid}.pid`
+  const hung = [process.execPath, ['-e', `require('fs').writeFileSync('${pid_file}', String(process.pid)); console.log('deleting'); process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)`]]
+  const hung_pid = () => Number(require('fs').readFileSync(pid_file, 'utf8'))
+  let cli: any
+
+  beforeAll(() => {
+    process.env.GARNET_CDK_SILENCE_SECONDS = '1'
+    process.env.GARNET_CDK_CHECK_SECONDS = '1'
+    jest.resetModules()
+    cli = require('../scripts/garnet-cdk')
+  })
+  afterAll(() => {
+    delete process.env.GARNET_CDK_SILENCE_SECONDS
+    delete process.env.GARNET_CDK_CHECK_SECONDS
+  })
+  beforeEach(() => {
+    jest.spyOn(console, 'error').mockImplementation(() => undefined)
+    jest.spyOn(process.stdout, 'write').mockImplementation(() => true)
+  })
+  afterEach(() => jest.restoreAllMocks())
+
+  const alive = (pid: number) => { try { process.kill(pid, 0); return true } catch { return false } }
+  test('ends with the CloudFormation result once the stack is gone, and the CLI is gone too', async () => {
+    let looks = 0
+    // Still deleting at the first look, deleted at the second
+    const cfn = { send: async () => {
+      if (looks++ === 0) return { Stacks: [{ StackStatus: 'DELETE_IN_PROGRESS' }] }
+      throw new Error('Stack with id Garnet does not exist')
+    } }
+    await expect(cli.run_cdk(cfn, 'destroy', [], [], Date.now(), hung)).resolves.toBe(0)
+    expect(looks).toBeGreaterThanOrEqual(2)
+    // Gone when the wrapper is done, not some time later: the wrapper exits right after
+    expect(alive(hung_pid())).toBe(false)
+  }, 30000)
+
+  test('a deploy that CloudFormation reports complete ends as a success, not as the killed CLI', async () => {
+    const cfn = { send: async () => ({ Stacks: [{ StackStatus: 'UPDATE_COMPLETE', LastUpdatedTime: new Date().toISOString(), Outputs: [] }] }) }
+    await expect(cli.run_cdk(cfn, 'deploy', [], [], Date.now() - 1000, hung)).resolves.toBe(0)
+  }, 30000)
+
+  test('stop ends a stopped process', async () => {
+    const { spawn } = require('child_process')
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'])
+    const exited = new Promise(r => child.on('exit', r))
+    process.kill(child.pid, 'SIGSTOP')
+    await cli.stop(child, exited)
+    expect(alive(child.pid)).toBe(false)
+  }, 30000)
+})
+
 export {}
