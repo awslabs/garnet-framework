@@ -18,14 +18,21 @@ const { spawn } = require('child_process')
 const fs = require('fs')
 const { CloudFormationClient, DescribeStacksCommand, DescribeStackEventsCommand } = require('@aws-sdk/client-cloudformation')
 const { RDSClient, DescribeDBClusterSnapshotsCommand } = require('@aws-sdk/client-rds')
-const { S3Client, HeadBucketCommand } = require('@aws-sdk/client-s3')
+const { S3Client, HeadBucketCommand, GetBucketLifecycleConfigurationCommand } = require('@aws-sdk/client-s3')
+const { AthenaClient, GetWorkGroupCommand } = require('@aws-sdk/client-athena')
+const { GlueClient, GetDatabaseCommand } = require('@aws-sdk/client-glue')
 
 const STACK_NAME = 'Garnet'
 const SILENCE_MS = Number(process.env.GARNET_CDK_SILENCE_SECONDS || 300) * 1000
 const CHECK_MS = Number(process.env.GARNET_CDK_CHECK_SECONDS || 30) * 1000
 const HANG_WARNING = 'exceeded the configured'
 const DB_CLUSTER = 'garnet-aurora-cluster'
+const WORKGROUP = 'garnet'
+const GLUE_DATABASE = 'garnetdb'
 const DESTROY_RETRIES = 1
+// The lifecycle rule the data lake purge sets when destroy_data runs out of time
+// (lib/stacks/garnet-lake/bucket/lambda/bucketCheck): S3 then empties the bucket
+const EXPIRE_RULE = 'garnet-destroy-data'
 
 const DEPLOY_DONE = ['CREATE_COMPLETE', 'UPDATE_COMPLETE']
 const DEPLOY_FAILED = ['CREATE_FAILED', 'ROLLBACK_COMPLETE', 'ROLLBACK_FAILED', 'UPDATE_ROLLBACK_COMPLETE',
@@ -83,41 +90,81 @@ const write_outputs = (path, stack) => {
 }
 
 /**
- * After a destroy, what is still there. destroy_data decides this at deploy
- * time, so check the account rather than the configuration file.
+ * 'gone', 'kept', or 'expiring': S3 is emptying the bucket because the
+ * destroy_data purge ran out of time. HeadBucket and the lifecycle lookup both
+ * answer 404 for different reasons (no bucket, no lifecycle configuration), so
+ * the two are told apart by the call that failed.
  */
-const report_kept = async (region, account, started) => {
-  const kept = []
+const bucket_state = async (s3, bucket, account) => {
   try {
-    const { DBClusterSnapshots } = await new RDSClient({ region }).send(new DescribeDBClusterSnapshotsCommand({ DBClusterIdentifier: DB_CLUSTER, SnapshotType: 'manual' }))
+    await s3.send(new HeadBucketCommand({ Bucket: bucket, ExpectedBucketOwner: account }))
+  } catch (e) {
+    if (e.$metadata?.httpStatusCode === 404) return 'gone'
+    throw e
+  }
+  try {
+    const { Rules } = await s3.send(new GetBucketLifecycleConfigurationCommand({ Bucket: bucket, ExpectedBucketOwner: account }))
+    return (Rules || []).some(r => r.ID === EXPIRE_RULE && r.Status === 'Enabled') ? 'expiring' : 'kept'
+  } catch (e) {
+    if (e.name === 'NoSuchLifecycleConfiguration') return 'kept'
+    throw e
+  }
+}
+
+/**
+ * After a destroy, what is still there. destroy_data decides this at deploy
+ * time, so check the account rather than the configuration file. `clients`
+ * replaces the AWS clients in tests.
+ */
+const report_kept = async (region, account, started, clients = {}) => {
+  const rds = clients.rds || new RDSClient({ region })
+  const s3 = clients.s3 || new S3Client({ region })
+  const athena = clients.athena || new AthenaClient({ region })
+  const glue = clients.glue || new GlueClient({ region })
+  const kept = []
+  // With destroy_data the cluster is deleted without a final snapshot, so a
+  // snapshot taken during this destroy proves destroy_data was false
+  let snapshot_taken = false
+  try {
+    const { DBClusterSnapshots } = await rds.send(new DescribeDBClusterSnapshotsCommand({ DBClusterIdentifier: DB_CLUSTER, SnapshotType: 'manual' }))
     for (const snap of DBClusterSnapshots || []) {
       const fresh = new Date(snap.SnapshotCreateTime).getTime() >= started - 60000
-      kept.push(`Aurora snapshot ${snap.DBClusterSnapshotIdentifier} (${snap.AllocatedStorage ?? '?'} GiB, ${fresh ? 'taken by this destroy' : `from an earlier destroy, ${snap.SnapshotCreateTime.toISOString?.() ?? snap.SnapshotCreateTime}`}). Billed until deleted:\n` +
+      snapshot_taken ||= fresh
+      kept.push(`Aurora snapshot ${snap.DBClusterSnapshotIdentifier} (${snap.AllocatedStorage ?? '?'} GiB, ${fresh ? 'taken by this destroy' : `from an earlier destroy, ${new Date(snap.SnapshotCreateTime).toISOString()}`}). Billed until deleted:\n` +
         `    aws rds delete-db-cluster-snapshot --region ${region} --db-cluster-snapshot-identifier ${snap.DBClusterSnapshotIdentifier}`)
     }
   } catch (e) {
     kept.push(`Could not list Aurora snapshots (${e.name})`)
   }
-  const s3 = new S3Client({ region })
   for (const bucket of [`garnet-datalake-${region}-${account}`, `garnet-datalake-${region}-${account}-athena-results`]) {
     try {
-      await s3.send(new HeadBucketCommand({ Bucket: bucket, ExpectedBucketOwner: account }))
-      kept.push(`Bucket ${bucket}`)
+      const state = await bucket_state(s3, bucket, account)
+      if (state === 'kept') kept.push(`Bucket ${bucket}`)
+      if (state === 'expiring') kept.push(`Bucket ${bucket}, too large to empty during the destroy. S3 deletes its objects within a few days. Then delete the empty bucket:\n` +
+        `    aws s3 rb s3://${bucket} --region ${region}`)
     } catch (e) {
-      if (e.$metadata?.httpStatusCode !== 404) kept.push(`Could not check bucket ${bucket} (${e.name})`)
+      kept.push(`Could not check bucket ${bucket} (${e.name})`)
     }
   }
-  const buckets_kept = kept.some(k => k.startsWith('Bucket'))
-  if (buckets_kept) kept.push(`Athena workgroup garnet and Glue database garnetdb`)
+  try {
+    await athena.send(new GetWorkGroupCommand({ WorkGroup: WORKGROUP }))
+    kept.push(`Athena workgroup ${WORKGROUP}`)
+  } catch (e) {
+    if (!/is not found/.test(e.message)) kept.push(`Could not check the Athena workgroup ${WORKGROUP} (${e.name})`)
+  }
+  try {
+    await glue.send(new GetDatabaseCommand({ CatalogId: account, Name: GLUE_DATABASE }))
+    kept.push(`Glue database ${GLUE_DATABASE}`)
+  } catch (e) {
+    if (e.name !== 'EntityNotFoundException') kept.push(`Could not check the Glue database ${GLUE_DATABASE} (${e.name})`)
+  }
   if (!kept.length) {
     console.error('\ngarnet-cdk: the stack is deleted, and no Garnet data is left in the account.')
     return
   }
-  // Kept by this destroy only when destroy_data was off: the buckets stay, or a snapshot was just taken
-  const kept_now = buckets_kept || kept.some(k => k.includes('taken by this destroy'))
   console.error(`\ngarnet-cdk: the stack is deleted. Still in the account:\n` +
     kept.map(k => `  - ${k}`).join('\n') +
-    (kept_now ? `\nThis destroy kept the data because destroy_data is false. To have destroy delete it, set destroy_data: true in configuration.ts and deploy before destroying.` : ''))
+    (snapshot_taken ? `\nThis destroy kept the data because destroy_data is false. To have destroy delete it, set destroy_data: true in configuration.ts and deploy before destroying.` : ''))
 }
 
 /**
@@ -228,18 +275,76 @@ const failures = async (cfn, id = STACK_NAME) => {
   return found.length ? found : ['no reason reported']
 }
 
-const main = async () => {
-  const [command, ...rest] = process.argv.slice(2)
+/**
+ * The stack once CloudFormation has stopped deleting it. cdk can exit before
+ * that, when it crashes or loses its connection, and the deletion goes on.
+ * Gives up after `errors` failed reads in a row.
+ */
+const settle = async (cfn, ref, wait_ms = CHECK_MS, errors = 3) => {
+  const pause = () => new Promise(r => setTimeout(r, wait_ms))
+  let failed = 0
+  let said = false
+  for (;;) {
+    let stack
+    try {
+      stack = await describe(cfn, ref.id)
+      failed = 0
+    } catch {
+      if (++failed >= errors) return undefined
+      await pause()
+      continue
+    }
+    if (stack?.StackStatus !== 'DELETE_IN_PROGRESS') return stack
+    if (!said) console.error('garnet-cdk: cdk exited, but CloudFormation is still deleting the stack. Waiting for the result')
+    said = true
+    await pause()
+  }
+}
+
+/**
+ * The destroy, tried once more when CloudFormation reports DELETE_FAILED. Some
+ * delete failures clear on a second try: a resource that was still being
+ * created when a deploy rolled back, or an internal error on the AWS side.
+ * CloudFormation retries only what is left. `run` runs cdk once and returns
+ * its exit code.
+ */
+const destroy_until_settled = async (cfn, ref, run, retries = DESTROY_RETRIES, wait_ms = CHECK_MS) => {
+  let code = await run()
+  for (let attempt = 0; code !== 0; attempt++) {
+    const stack = await settle(cfn, ref, wait_ms)
+    if (stack?.StackStatus === 'DELETE_COMPLETE') return 0
+    if (stack?.StackStatus !== 'DELETE_FAILED') return code
+    const why = (await failures(cfn, ref.id)).map(f => `  - ${f}`).join('\n')
+    if (attempt >= retries) {
+      console.error(`\ngarnet-cdk: the deletion failed again:\n${why}`)
+      return code
+    }
+    console.error(`\ngarnet-cdk: the deletion failed:\n${why}\nTrying again (${attempt + 1}/${retries}).`)
+    code = await run()
+  }
+  return code
+}
+
+/**
+ * Returns the exit code. `deps` replaces the configured region, the
+ * CloudFormation client, cdk and the report in tests.
+ */
+const main = async (argv = process.argv.slice(2), env = process.env, deps = {}) => {
+  const [command, ...rest] = argv
   if (!['deploy', 'destroy'].includes(command)) {
     console.error('usage: node scripts/garnet-cdk.js deploy|destroy [cdk options]')
-    process.exit(2)
+    return 2
   }
+  // cdk reads --profile itself. The AWS calls made here take it from
+  // AWS_PROFILE, which the SDK uses even when access keys are also set
   const profile = option(rest, '--profile')
-  if (profile) process.env.AWS_PROFILE = profile
-  const { Parameters } = loadParameters()
-  const watched = watch_region(Parameters.aws_region, process.env)
+  if (profile) env.AWS_PROFILE = profile
+  const configured = 'region' in deps ? deps.region : loadParameters().Parameters.aws_region
+  const watched = watch_region(configured, env)
   if (watched.note) console.error(`garnet-cdk: ${watched.note}`)
-  const cfn = new CloudFormationClient(watched.region ? { region: watched.region } : {})
+  const cfn = (deps.cloudformation || (config => new CloudFormationClient(config)))(watched.region ? { region: watched.region } : {})
+  const run = deps.run || run_cdk
+  const report = deps.report || report_kept
 
   const started = Date.now()
   const before = await describe(cfn).catch(() => null)
@@ -249,19 +354,10 @@ const main = async () => {
   if (command === 'destroy' && !before) console.error(`garnet-cdk: no stack named ${STACK_NAME} in ${region}. cdk decides how this ends`)
   const args = [command, ...(command === 'destroy' && !rest.includes('--force') ? ['--force'] : []), ...rest]
 
-  let code = await run_cdk(cfn, command, args, rest, started, ref)
-  // Some delete failures clear on a second try: a resource that was still being
-  // created when a deploy rolled back, or an internal error on the AWS side.
-  // CloudFormation retries only what is left
-  for (let attempt = 1; command === 'destroy' && code !== 0 && attempt <= DESTROY_RETRIES; attempt++) {
-    const stack = await describe(cfn, ref.id).catch(() => undefined)
-    if (stack?.StackStatus === 'DELETE_COMPLETE') { code = 0; break }
-    if (stack?.StackStatus !== 'DELETE_FAILED') break
-    console.error(`\ngarnet-cdk: the deletion failed:\n${(await failures(cfn, ref.id)).map(f => `  - ${f}`).join('\n')}\nTrying again (${attempt}/${DESTROY_RETRIES}).`)
-    code = await run_cdk(cfn, command, args, rest, Date.now(), ref)
-  }
-  if (command === 'destroy' && code === 0 && account) await report_kept(region, account, started)
-  process.exit(code)
+  if (command === 'deploy') return run(cfn, command, args, rest, started, ref)
+  const code = await destroy_until_settled(cfn, ref, () => run(cfn, command, args, rest, Date.now(), ref))
+  if (code === 0 && account) await report(region, account, started)
+  return code
 }
 
 /**
@@ -284,7 +380,7 @@ const loadParameters = () => {
 }
 
 if (require.main === module) {
-  main().catch(e => { console.error(e); process.exit(1) })
+  main().then(code => process.exit(code), e => { console.error(e); process.exit(1) })
 }
 
-module.exports = { outcome, report_kept, failures, run_cdk, stop, watch_region }
+module.exports = { outcome, report_kept, bucket_state, failures, run_cdk, stop, watch_region, option, write_outputs, settle, destroy_until_settled, main }

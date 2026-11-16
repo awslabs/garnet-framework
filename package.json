@@ -19,7 +19,9 @@
     "preinstall": "node install.js"
   },
   "devDependencies": {
+    "@aws-sdk/client-athena": "^3.1169.0",
     "@aws-sdk/client-cloudformation": "^3.1169.0",
+    "@aws-sdk/client-glue": "^3.1169.0",
     "@aws-sdk/client-rds": "^3.1169.0",
     "@aws-sdk/client-s3": "^3.1169.0",
     "@eslint/js": "^9.39.5",

@@ -1,0 +1,292 @@
+/**
+ * scripts/garnet-cdk.js beyond the watchdog (test/vpc-release.test.ts): the
+ * command line, the outputs file, the destroy retry, and the report of what a
+ * destroy left in the account. AWS is replaced by clients that answer the way
+ * the real services did when probed (error names and messages included).
+ */
+import * as fs from 'fs'
+import * as os from 'os'
+import * as path from 'path'
+
+process.env.GARNET_CDK_CHECK_SECONDS = '0.001'
+const cli = require('../scripts/garnet-cdk')
+const { DescribeStacksCommand, DescribeStackEventsCommand } = require('@aws-sdk/client-cloudformation')
+const { HeadBucketCommand, GetBucketLifecycleConfigurationCommand } = require('@aws-sdk/client-s3')
+
+const ACCOUNT = '111111111111'
+const REGION = 'ca-central-1'
+const STACK_ID = `arn:aws:cloudformation:${REGION}:${ACCOUNT}:stack/Garnet/0f0e`
+const LAKE = `garnet-datalake-${REGION}-${ACCOUNT}`
+const ATHENA = `${LAKE}-athena-results`
+
+const aws_error = (name: string, message: string, status?: number) =>
+  Object.assign(new Error(message), { name, $metadata: status ? { httpStatusCode: status } : {} })
+
+let errors: string[]
+beforeEach(() => {
+  errors = []
+  jest.spyOn(console, 'error').mockImplementation((...a: any[]) => { errors.push(a.join(' ')) })
+})
+afterEach(() => jest.restoreAllMocks())
+const printed = () => errors.join('\n')
+
+/** CloudFormation answering DescribeStacks from `statuses`, one per call, the last one repeating. */
+const cloudformation = (statuses: (string | null | Error)[], events: any[] = []) => {
+  const calls: string[] = []
+  let i = 0
+  return {
+    calls,
+    config: { region: async () => REGION },
+    async send(cmd: any) {
+      if (cmd instanceof DescribeStacksCommand) {
+        calls.push(cmd.input.StackName)
+        const s = statuses[Math.min(i++, statuses.length - 1)]
+        if (s instanceof Error) throw s
+        if (s === null) throw aws_error('ValidationError', `Stack with id ${cmd.input.StackName} does not exist`)
+        return { Stacks: [{ StackId: STACK_ID, StackName: 'Garnet', StackStatus: s }] }
+      }
+      if (cmd instanceof DescribeStackEventsCommand) return { StackEvents: events }
+      throw new Error(`unexpected ${cmd.constructor.name}`)
+    }
+  }
+}
+
+describe('command line', () => {
+  test.each([
+    [['--profile', 'test'], 'test'],
+    [['--profile=test'], 'test'],
+    [['--outputs-file=out=1.json'], undefined],
+    [['--all'], undefined],
+  ])('option --profile in %j is %s', (args, expected) => {
+    expect(cli.option(args, '--profile')).toBe(expected)
+  })
+
+  test('keeps an = inside the value', () => {
+    expect(cli.option(['--outputs-file=out=1.json'], '--outputs-file')).toBe('out=1.json')
+  })
+})
+
+describe('outputs file written for a CLI that was stopped', () => {
+  test('has the shape cdk writes: outputs by key under the stack name', () => {
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'garnet-cdk-')), 'cdk-outputs.json')
+    cli.write_outputs(file, { Outputs: [
+      { OutputKey: 'GarnetEndpoint', OutputValue: 'https://api.example/' },
+      { OutputKey: 'GarnetVersion', OutputValue: '1.7.0' }] })
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ Garnet: { GarnetEndpoint: 'https://api.example/', GarnetVersion: '1.7.0' } })
+    cli.write_outputs(file, {})
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ Garnet: {} })
+  })
+})
+
+describe('destroy, retried once', () => {
+  const runs = (codes: number[]) => {
+    const fn = jest.fn(async () => codes.shift() ?? 1)
+    return fn
+  }
+  const failed_event = { LogicalResourceId: 'GarnetApiVpcLink', ResourceType: 'AWS::ApiGatewayV2::VpcLink', ResourceStatus: 'DELETE_FAILED', ResourceStatusReason: 'Internal Failure', StackId: STACK_ID }
+
+  test('a destroy that succeeds runs cdk once', async () => {
+    const run = runs([0])
+    await expect(cli.destroy_until_settled(cloudformation(['DELETE_COMPLETE']), { id: STACK_ID }, run, 1, 1)).resolves.toBe(0)
+    expect(run).toHaveBeenCalledTimes(1)
+  })
+
+  test('a failed deletion is explained, then tried again', async () => {
+    const run = runs([1, 0])
+    await expect(cli.destroy_until_settled(cloudformation(['DELETE_FAILED'], [failed_event]), { id: STACK_ID }, run, 1, 1)).resolves.toBe(0)
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(printed()).toContain('the deletion failed:\n  - GarnetApiVpcLink (AWS::ApiGatewayV2::VpcLink): Internal Failure\nTrying again (1/1).')
+  })
+
+  test('a deletion that fails twice says why again and returns the failure', async () => {
+    const run = runs([1, 1])
+    await expect(cli.destroy_until_settled(cloudformation(['DELETE_FAILED'], [failed_event]), { id: STACK_ID }, run, 1, 1)).resolves.toBe(1)
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(printed()).toContain('the deletion failed again:\n  - GarnetApiVpcLink (AWS::ApiGatewayV2::VpcLink): Internal Failure')
+  })
+
+  test('cdk failing after CloudFormation finished the deletion is a success', async () => {
+    const run = runs([1])
+    await expect(cli.destroy_until_settled(cloudformation(['DELETE_COMPLETE']), { id: STACK_ID }, run, 1, 1)).resolves.toBe(0)
+    expect(run).toHaveBeenCalledTimes(1)
+  })
+
+  test('cdk exiting while CloudFormation is still deleting waits for the result', async () => {
+    const run = runs([1])
+    const cfn = cloudformation(['DELETE_IN_PROGRESS', 'DELETE_IN_PROGRESS', 'DELETE_COMPLETE'])
+    await expect(cli.destroy_until_settled(cfn, { id: STACK_ID }, run, 1, 1)).resolves.toBe(0)
+    expect(cfn.calls).toEqual([STACK_ID, STACK_ID, STACK_ID])
+    expect(errors.filter(e => e.includes('still deleting'))).toHaveLength(1)
+  })
+
+  test('cdk failing on a stack that is not being deleted is not retried', async () => {
+    const run = runs([1])
+    await expect(cli.destroy_until_settled(cloudformation(['UPDATE_COMPLETE']), { id: STACK_ID }, run, 1, 1)).resolves.toBe(1)
+    expect(run).toHaveBeenCalledTimes(1)
+  })
+
+  test('reading the stack may fail twice in a row, not three times', async () => {
+    const throttled = aws_error('Throttling', 'Rate exceeded')
+    await expect(cli.settle(cloudformation([throttled, throttled, 'DELETE_COMPLETE']), { id: STACK_ID }, 1)).resolves.toMatchObject({ StackStatus: 'DELETE_COMPLETE' })
+    await expect(cli.settle(cloudformation([throttled, throttled, throttled, 'DELETE_COMPLETE']), { id: STACK_ID }, 1)).resolves.toBeUndefined()
+  })
+})
+
+describe('main', () => {
+  const setup = (statuses: (string | null)[], codes: number[]) => {
+    const seen: any = {}
+    const deps = {
+      region: REGION,
+      cloudformation: (config: any) => { seen.config = config; seen.profile = env.AWS_PROFILE; return cfn },
+      run: jest.fn(async (..._: any[]) => codes.shift() ?? 1),
+      report: jest.fn(async () => undefined)
+    }
+    const cfn = cloudformation(statuses)
+    const env: Record<string, string> = {}
+    return { deps, env, seen, cfn }
+  }
+
+  test('an unknown command is a usage error', async () => {
+    await expect(cli.main(['synth'], {}, { region: REGION })).resolves.toBe(2)
+  })
+
+  test('--profile is in the environment before the first AWS call', async () => {
+    const { deps, env, seen } = setup(['CREATE_COMPLETE', 'DELETE_COMPLETE'], [0])
+    await cli.main(['destroy', '--all', '--profile', 'garnet-test'], env, deps)
+    expect(seen.profile).toBe('garnet-test')
+    expect(seen.config).toEqual({ region: REGION })
+  })
+
+  test('destroy runs cdk with --force once, on the stack id, and reports what is left', async () => {
+    const { deps, env } = setup(['CREATE_COMPLETE', 'DELETE_COMPLETE'], [0])
+    const started = Date.now()
+    await expect(cli.main(['destroy', '--all'], env, deps)).resolves.toBe(0)
+    const [, command, args, rest, , ref] = deps.run.mock.calls[0]
+    expect([command, args, rest, ref]).toEqual(['destroy', ['destroy', '--force', '--all'], ['--all'], { id: STACK_ID }])
+    expect(deps.report).toHaveBeenCalledWith(REGION, ACCOUNT, expect.any(Number))
+    expect((deps.report.mock.calls[0] as any)[2]).toBeGreaterThanOrEqual(started)
+  })
+
+  test('destroy keeps a --force given on the command line single', async () => {
+    const { deps, env } = setup(['CREATE_COMPLETE', 'DELETE_COMPLETE'], [0])
+    await cli.main(['destroy', '--force'], env, deps)
+    expect(deps.run.mock.calls[0][2]).toEqual(['destroy', '--force'])
+  })
+
+  test('a destroy that fails after its retry reports nothing and fails', async () => {
+    const { deps, env } = setup(['CREATE_COMPLETE', 'DELETE_FAILED'], [1, 1])
+    await expect(cli.main(['destroy'], env, deps)).resolves.toBe(1)
+    expect(deps.run).toHaveBeenCalledTimes(2)
+    expect(deps.report).not.toHaveBeenCalled()
+  })
+
+  test('destroy without a stack says so and leaves the outcome to cdk', async () => {
+    const { deps, env } = setup([null], [0])
+    await expect(cli.main(['destroy'], env, deps)).resolves.toBe(0)
+    expect(printed()).toContain(`no stack named Garnet in ${REGION}. cdk decides how this ends`)
+    expect(deps.run.mock.calls[0][5]).toEqual({ id: 'Garnet' })
+    expect(deps.report).not.toHaveBeenCalled()
+  })
+
+  test('deploy runs cdk once, failure included, without --force', async () => {
+    const { deps, env } = setup(['UPDATE_COMPLETE', 'UPDATE_ROLLBACK_COMPLETE'], [1])
+    await expect(cli.main(['deploy', '--all'], env, deps)).resolves.toBe(1)
+    expect(deps.run).toHaveBeenCalledTimes(1)
+    expect(deps.run.mock.calls[0][2]).toEqual(['deploy', '--all'])
+    expect(deps.report).not.toHaveBeenCalled()
+  })
+
+  test('watches the configured region when AWS_REGION points elsewhere', async () => {
+    const { deps, env, seen } = setup(['CREATE_COMPLETE', 'DELETE_COMPLETE'], [0])
+    env.AWS_REGION = 'us-west-2'
+    await cli.main(['destroy'], env, deps)
+    expect(seen.config).toEqual({ region: REGION })
+    expect(printed()).toContain(`AWS_REGION is us-west-2, but Garnet deploys to ${REGION}`)
+  })
+})
+
+describe('what a destroy left in the account', () => {
+  const started = Date.parse('2026-11-16T10:00:00Z')
+  type World = { snapshots?: any[], buckets?: Record<string, 'kept' | 'expiring'>, workgroup?: boolean, database?: boolean, deny?: string[] }
+  const clients = (w: World) => {
+    const deny = (what: string) => { if (w.deny?.includes(what)) throw aws_error('AccessDenied', 'Access Denied', 403) }
+    return {
+      rds: { async send() { deny('rds'); return { DBClusterSnapshots: w.snapshots || [] } } },
+      s3: {
+        async send(cmd: any) {
+          deny('s3')
+          const state = (w.buckets || {})[cmd.input.Bucket]
+          if (cmd instanceof HeadBucketCommand) {
+            if (!state) throw aws_error('NotFound', 'UnknownError', 404)
+            return {}
+          }
+          if (cmd instanceof GetBucketLifecycleConfigurationCommand) {
+            if (state === 'kept') throw aws_error('NoSuchLifecycleConfiguration', 'The lifecycle configuration does not exist', 404)
+            return { Rules: [{ ID: 'garnet-destroy-data', Status: 'Enabled' }, { ID: 'garnet-destroy-data-markers', Status: 'Enabled' }] }
+          }
+          throw new Error(`unexpected ${cmd.constructor.name}`)
+        }
+      },
+      athena: { async send() { deny('athena'); if (!w.workgroup) throw aws_error('InvalidRequestException', 'WorkGroup is not found.', 400); return {} } },
+      glue: { async send() { deny('glue'); if (!w.database) throw aws_error('EntityNotFoundException', 'Database garnetdb not found.', 400); return {} } }
+    }
+  }
+  const snapshot = (minutes_after_start: number) => ({
+    DBClusterSnapshotIdentifier: `garnet-snap-${minutes_after_start}`, AllocatedStorage: 1,
+    SnapshotCreateTime: new Date(started + minutes_after_start * 60000)
+  })
+
+  test('nothing', async () => {
+    await cli.report_kept(REGION, ACCOUNT, started, clients({}))
+    expect(printed()).toContain('the stack is deleted, and no Garnet data is left in the account.')
+  })
+
+  test('a default destroy: snapshot, buckets, workgroup and database, and how to delete them next time', async () => {
+    await cli.report_kept(REGION, ACCOUNT, started, clients({ snapshots: [snapshot(20)], buckets: { [LAKE]: 'kept', [ATHENA]: 'kept' }, workgroup: true, database: true }))
+    const out = printed()
+    expect(out).toContain('garnet-snap-20 (1 GiB, taken by this destroy)')
+    expect(out).toContain(`aws rds delete-db-cluster-snapshot --region ${REGION} --db-cluster-snapshot-identifier garnet-snap-20`)
+    expect(out).toContain(`  - Bucket ${LAKE}\n  - Bucket ${ATHENA}\n  - Athena workgroup garnet\n  - Glue database garnetdb`)
+    expect(out).toContain('This destroy kept the data because destroy_data is false.')
+  })
+
+  test('destroy_data that ran out of time: S3 is emptying the buckets, nothing about destroy_data being false', async () => {
+    await cli.report_kept(REGION, ACCOUNT, started, clients({ buckets: { [LAKE]: 'expiring', [ATHENA]: 'expiring' } }))
+    const out = printed()
+    expect(out).toContain(`Bucket ${LAKE}, too large to empty during the destroy. S3 deletes its objects within a few days. Then delete the empty bucket:\n    aws s3 rb s3://${LAKE} --region ${REGION}`)
+    expect(out).toContain(`aws s3 rb s3://${ATHENA} --region ${REGION}`)
+    expect(out).not.toContain('destroy_data is false')
+    expect(out).not.toContain('workgroup')
+  })
+
+  test('a snapshot from an earlier destroy is listed with its date, and proves nothing about this one', async () => {
+    await cli.report_kept(REGION, ACCOUNT, started, clients({ snapshots: [snapshot(-3000)] }))
+    const out = printed()
+    expect(out).toContain('garnet-snap--3000 (1 GiB, from an earlier destroy, 2026-11-14T08:00:00.000Z)')
+    expect(out).not.toContain('destroy_data is false')
+  })
+
+  test('what it may not read is said, not taken as deleted', async () => {
+    await cli.report_kept(REGION, ACCOUNT, started, clients({ deny: ['rds', 's3', 'athena', 'glue'] }))
+    const out = printed()
+    expect(out).toContain('Could not list Aurora snapshots (AccessDenied)')
+    expect(out).toContain(`Could not check bucket ${LAKE} (AccessDenied)`)
+    expect(out).toContain('Could not check the Athena workgroup garnet (AccessDenied)')
+    expect(out).toContain('Could not check the Glue database garnetdb (AccessDenied)')
+    expect(out).not.toContain('no Garnet data is left')
+  })
+
+  test.each([
+    [{ Rules: [{ ID: 'garnet-destroy-data', Status: 'Enabled' }] }, 'expiring'],
+    [{ Rules: [{ ID: 'garnet-destroy-data', Status: 'Disabled' }] }, 'kept'],
+    [{ Rules: [{ ID: 'archive', Status: 'Enabled' }] }, 'kept'],
+  ])('a bucket with lifecycle %j is %s', async (lifecycle, state) => {
+    const s3 = { async send(cmd: any) { return cmd instanceof HeadBucketCommand ? {} : lifecycle } }
+    await expect(cli.bucket_state(s3, LAKE, ACCOUNT)).resolves.toBe(state)
+  })
+
+  test('a bucket another account owns is an error, not gone', async () => {
+    const s3 = { async send() { throw aws_error('Forbidden', 'UnknownError', 403) } }
+    await expect(cli.bucket_state(s3, LAKE, ACCOUNT)).rejects.toMatchObject({ name: 'Forbidden' })
+  })
+})
