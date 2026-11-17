@@ -226,6 +226,29 @@ describe('main', () => {
     expect(deps.run).toHaveBeenCalledTimes(2)
   })
 
+  // Taken for "no stack", a failed read would skip the report and the log group
+  // cleanup of a destroy that succeeds, and lose the time an earlier deletion failed
+  test('a stack it cannot read stops it before cdk runs, and says why', async () => {
+    const throttled = aws_error('Throttling', 'Rate exceeded')
+    for (const command of ['destroy', 'deploy']) {
+      errors.length = 0
+      const { deps, env } = setup([throttled, throttled, throttled, 'DELETE_COMPLETE'] as any, [0])
+      await expect(cli.main([command], env, { ...deps, wait_ms: 1 })).resolves.toBe(1)
+      expect(deps.run).not.toHaveBeenCalled()
+      expect(printed()).toContain(`garnet-cdk: could not read the stack Garnet (Throttling: Rate exceeded). cdk was not started, ` +
+        `nothing was ${command === 'destroy' ? 'deleted' : 'deployed'}: run the ${command} again`)
+    }
+  })
+
+  test('a read that fails, then works, is the stack', async () => {
+    const throttled = aws_error('Throttling', 'Rate exceeded')
+    const { deps, env } = setup([throttled, deleted('DELETE_FAILED', 0), deleted('DELETE_FAILED', 1), 'DELETE_COMPLETE'] as any, [1, 0])
+    await expect(cli.main(['destroy'], env, { ...deps, wait_ms: 1 })).resolves.toBe(0)
+    expect(deps.run.mock.calls[0][5]).toEqual({ id: STACK_ID, deleted_at: deleted('DELETE_FAILED', 1).DeletionTime })
+    expect(deps.clean_logs).toHaveBeenCalledWith(REGION, STACK_ID)
+    expect(deps.report).toHaveBeenCalled()
+  })
+
   test('destroy without a stack says so and leaves the outcome to cdk', async () => {
     const { deps, env } = setup([null], [0])
     await expect(cli.main(['destroy'], env, deps)).resolves.toBe(0)

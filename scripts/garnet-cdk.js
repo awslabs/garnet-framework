@@ -63,6 +63,23 @@ const describe = async (cfn, id = STACK_NAME) => {
 }
 
 /**
+ * The stack before cdk runs, or null when there is none. Gives up after
+ * `attempts` failed reads: taking an error for "no stack" would lose the stack id
+ * and the time an earlier deletion failed, and with them the report, the log
+ * group cleanup and the retry of a destroy.
+ */
+const read_stack = async (cfn, wait_ms = 2000, attempts = 3) => {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await describe(cfn)
+    } catch (e) {
+      if (attempt >= attempts) throw e
+      await new Promise(r => setTimeout(r, attempt * wait_ms))
+    }
+  }
+}
+
+/**
  * Whether the stack was deleted again since an earlier deletion left it at
  * `deleted_at`. DeleteStack sets DeletionTime at every call, and CloudFormation
  * keeps it on a stack whose deletion failed. Both times come from AWS, so the
@@ -449,7 +466,14 @@ const main = async (argv = process.argv.slice(2), env = process.env, deps = {}) 
   const clean_logs = deps.clean_logs || delete_log_groups
 
   const started = Date.now()
-  const before = await describe(cfn).catch(() => null)
+  let before
+  try {
+    before = await read_stack(cfn, deps.wait_ms)
+  } catch (e) {
+    console.error(`garnet-cdk: could not read the stack ${STACK_NAME} (${e.name}: ${e.message}). ` +
+      `cdk was not started, nothing was ${command === 'destroy' ? 'deleted' : 'deployed'}: run the ${command} again`)
+    return 1
+  }
   const region = await cfn.config.region()
   const account = before ? before.StackId.split(':')[4] : undefined
   const ref = { id: before ? before.StackId : STACK_NAME, deleted_at: before ? before.DeletionTime : undefined }
