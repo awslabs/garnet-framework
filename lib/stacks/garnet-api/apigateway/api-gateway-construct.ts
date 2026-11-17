@@ -6,7 +6,8 @@ import { Function as LambdaFunction, Runtime, Code, Permission } from 'aws-cdk-l
 import { ApplicationLoadBalancer } from "aws-cdk-lib/aws-elasticloadbalancingv2"
 import { HttpLambdaAuthorizer, HttpLambdaResponseType } from "aws-cdk-lib/aws-apigatewayv2-authorizers"
 import { ServicePrincipal } from "aws-cdk-lib/aws-iam"
-import { Aws, Duration } from "aws-cdk-lib"
+import { Aws, Duration, RemovalPolicy } from "aws-cdk-lib"
+import { LogGroup, RetentionDays } from "aws-cdk-lib/aws-logs"
 import { AuthorizationType, CfnAuthorizer } from "aws-cdk-lib/aws-apigateway"
 import { Parameters } from "../../../../configuration"
 
@@ -73,10 +74,18 @@ export class GarnetApiGateway extends Construct{
 
 
 
+        // In the stack, as for every Garnet function: Lambda's own /aws/lambda group
+        // would outlive the stack
+        const corsLogs = new LogGroup(this, 'CorsPreflightLogs', {
+            retention: RetentionDays.ONE_MONTH,
+            removalPolicy: RemovalPolicy.DESTROY
+        })
+
         // Create CORS preflight Lambda function first
         const corsLambda = new LambdaFunction(this, 'CorsPreflightHandler', {
             functionName: 'garnet-api-cors-preflight',
             runtime: Runtime.NODEJS_24_X,
+            logGroup: corsLogs,
             handler: 'index.handler',
             code: Code.fromInline(`
 exports.handler  = async (event) => {

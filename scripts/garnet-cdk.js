@@ -9,14 +9,17 @@
  * silent for a while, or prints that warning, it asks CloudFormation for the
  * stack status. If the stack has reached a final state, it stops the CLI and
  * exits with that result. Otherwise it keeps waiting. A destroy that fails is
- * tried once more, after printing why each resource could not be deleted.
+ * tried once more, after printing why each resource could not be deleted. Once
+ * the stack is deleted, it deletes the log groups AWS services created for it
+ * outside the stack, and says what is still in the account.
  *
  * Usage: node scripts/garnet-cdk.js deploy|destroy [cdk options]
  */
 
 const { spawn } = require('child_process')
 const fs = require('fs')
-const { CloudFormationClient, DescribeStacksCommand, DescribeStackEventsCommand } = require('@aws-sdk/client-cloudformation')
+const { CloudFormationClient, DescribeStacksCommand, DescribeStackEventsCommand, ListStackResourcesCommand } = require('@aws-sdk/client-cloudformation')
+const { CloudWatchLogsClient, DeleteLogGroupCommand } = require('@aws-sdk/client-cloudwatch-logs')
 const { RDSClient, DescribeDBClusterSnapshotsCommand } = require('@aws-sdk/client-rds')
 const { S3Client, HeadBucketCommand, GetBucketLifecycleConfigurationCommand } = require('@aws-sdk/client-s3')
 const { AthenaClient, GetWorkGroupCommand } = require('@aws-sdk/client-athena')
@@ -124,11 +127,88 @@ const bucket_state = async (s3, bucket, account) => {
 }
 
 /**
- * After a destroy, what is still there. destroy_data decides this at deploy
- * time, so check the account rather than the configuration file. `clients`
- * replaces the AWS clients in tests.
+ * The log groups AWS services create on their own for resources of the stack,
+ * which deleting the stack leaves (every destroy of the 1.7.0 release tests
+ * left the first three): Lambda's /aws/lambda/<function> for a function without
+ * a log group in the stack, RDS Proxy's, and ECS Container Insights'. Also a log
+ * group of the stack that a custom resource wrote to again after CloudFormation
+ * deleted it. Only resources CloudFormation deleted count: one it kept is in use.
  */
-const report_kept = async (region, account, started, clients = {}) => {
+const SERVICE_LOG_GROUPS = {
+  'AWS::Lambda::Function': name => `/aws/lambda/${name}`,
+  'AWS::Logs::LogGroup': name => name,
+  'AWS::RDS::DBProxy': name => `/aws/rds/proxy/${name}`,
+  'AWS::ECS::Cluster': name => `/aws/ecs/containerinsights/${name}/performance`
+}
+
+/** Read from the deleted stack and its nested stacks, which CloudFormation keeps listing by id. */
+const log_groups_of = async (cfn, stack_id) => {
+  const names = new Set()
+  const visit = async (id, depth) => {
+    let NextToken
+    do {
+      const page = await cfn.send(new ListStackResourcesCommand({ StackName: id, NextToken }))
+      for (const r of page.StackResourceSummaries || []) {
+        if (!r.PhysicalResourceId || r.ResourceStatus !== 'DELETE_COMPLETE') continue
+        if (r.ResourceType === 'AWS::CloudFormation::Stack') {
+          if (depth < 3) await visit(r.PhysicalResourceId, depth + 1)
+        } else if (SERVICE_LOG_GROUPS[r.ResourceType]) {
+          names.add(SERVICE_LOG_GROUPS[r.ResourceType](r.PhysicalResourceId))
+        }
+      }
+      NextToken = page.NextToken
+    } while (NextToken)
+  }
+  await visit(stack_id, 0)
+  return [...names]
+}
+
+/**
+ * Once the stack is deleted nothing writes to those log groups any more:
+ * deletes them, and returns what could not be deleted, for the report.
+ * `clients` replaces the AWS clients in tests.
+ */
+const delete_log_groups = async (region, stack_id, clients = {}) => {
+  const cfn = clients.cloudformation || new CloudFormationClient({ region })
+  const logs = clients.logs || new CloudWatchLogsClient({ region })
+  let names
+  try {
+    names = await log_groups_of(cfn, stack_id)
+  } catch (e) {
+    return [`Could not list the resources of the deleted stack, to find the log groups it leaves (${e.name})`]
+  }
+  const deleted = []
+  const left = []
+  for (const name of names) {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await logs.send(new DeleteLogGroupCommand({ logGroupName: name }))
+        deleted.push(name)
+      } catch (e) {
+        if (e.name === 'ThrottlingException' && attempt < 5) {
+          await new Promise(r => setTimeout(r, attempt * 1000))
+          continue
+        }
+        // Most of the names were never created: the function logs into a group of the stack
+        if (e.name !== 'ResourceNotFoundException') left.push(`Log group ${name} (could not delete it: ${e.name})`)
+      }
+      break
+    }
+  }
+  if (deleted.length) {
+    console.error(`\ngarnet-cdk: deleted ${deleted.length} log group${deleted.length === 1 ? '' : 's'} that AWS services created outside the stack:\n` +
+      deleted.map(n => `  - ${n}`).join('\n'))
+  }
+  return left
+}
+
+/**
+ * After a destroy, what is still there. destroy_data decides this at deploy
+ * time, so check the account rather than the configuration file. `left` is
+ * what delete_log_groups could not delete. `clients` replaces the AWS clients
+ * in tests.
+ */
+const report_kept = async (region, account, started, left = [], clients = {}) => {
   const rds = clients.rds || new RDSClient({ region })
   const s3 = clients.s3 || new S3Client({ region })
   const athena = clients.athena || new AthenaClient({ region })
@@ -170,6 +250,7 @@ const report_kept = async (region, account, started, clients = {}) => {
   } catch (e) {
     if (e.name !== 'EntityNotFoundException') kept.push(`Could not check the Glue database ${GLUE_DATABASE} (${e.name})`)
   }
+  kept.push(...left)
   if (!kept.length) {
     console.error('\ngarnet-cdk: the stack is deleted, and no Garnet data is left in the account.')
     return
@@ -365,6 +446,7 @@ const main = async (argv = process.argv.slice(2), env = process.env, deps = {}) 
   const cfn = (deps.cloudformation || (config => new CloudFormationClient(config)))(watched.region ? { region: watched.region } : {})
   const run = deps.run || run_cdk
   const report = deps.report || report_kept
+  const clean_logs = deps.clean_logs || delete_log_groups
 
   const started = Date.now()
   const before = await describe(cfn).catch(() => null)
@@ -376,7 +458,7 @@ const main = async (argv = process.argv.slice(2), env = process.env, deps = {}) 
 
   if (command === 'deploy') return run(cfn, command, args, rest, started, ref)
   const code = await destroy_until_settled(cfn, ref, () => run(cfn, command, args, rest, Date.now(), ref))
-  if (code === 0 && account) await report(region, account, started)
+  if (code === 0 && account) await report(region, account, started, await clean_logs(region, ref.id))
   return code
 }
 
@@ -403,4 +485,4 @@ if (require.main === module) {
   main().then(code => process.exit(code), e => { console.error(e); process.exit(1) })
 }
 
-module.exports = { outcome, report_kept, bucket_state, failures, run_cdk, stop, watch_region, option, write_outputs, settle, destroy_until_settled, main }
+module.exports = { outcome, report_kept, delete_log_groups, bucket_state, failures, run_cdk, stop, watch_region, option, write_outputs, settle, destroy_until_settled, main }

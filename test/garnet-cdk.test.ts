@@ -10,7 +10,8 @@ import * as path from 'path'
 
 process.env.GARNET_CDK_CHECK_SECONDS = '0.001'
 const cli = require('../scripts/garnet-cdk')
-const { DescribeStacksCommand, DescribeStackEventsCommand } = require('@aws-sdk/client-cloudformation')
+const { DescribeStacksCommand, DescribeStackEventsCommand, ListStackResourcesCommand } = require('@aws-sdk/client-cloudformation')
+const { DeleteLogGroupCommand } = require('@aws-sdk/client-cloudwatch-logs')
 const { HeadBucketCommand, GetBucketLifecycleConfigurationCommand } = require('@aws-sdk/client-s3')
 
 const ACCOUNT = '111111111111'
@@ -172,7 +173,8 @@ describe('main', () => {
       region: REGION,
       cloudformation: (config: any) => { seen.config = config; seen.profile = env.AWS_PROFILE; return cfn },
       run: jest.fn(async (..._: any[]) => codes.shift() ?? 1),
-      report: jest.fn(async () => undefined)
+      report: jest.fn(async (..._: any[]) => undefined),
+      clean_logs: jest.fn(async (..._: any[]) => ['Log group /aws/rds/proxy/garnet-proxy-rds (could not delete it: AccessDeniedException)'])
     }
     const cfn = cloudformation(statuses)
     const env: Record<string, string> = {}
@@ -196,7 +198,10 @@ describe('main', () => {
     await expect(cli.main(['destroy', '--all'], env, deps)).resolves.toBe(0)
     const [, command, args, rest, , ref] = deps.run.mock.calls[0]
     expect([command, args, rest, ref]).toEqual(['destroy', ['destroy', '--force', '--all'], ['--all'], { id: STACK_ID }])
-    expect(deps.report).toHaveBeenCalledWith(REGION, ACCOUNT, expect.any(Number))
+    // The log groups go once the stack is gone, and what stays is in the report
+    expect(deps.clean_logs).toHaveBeenCalledWith(REGION, STACK_ID)
+    expect(deps.report).toHaveBeenCalledWith(REGION, ACCOUNT, expect.any(Number),
+      ['Log group /aws/rds/proxy/garnet-proxy-rds (could not delete it: AccessDeniedException)'])
     expect((deps.report.mock.calls[0] as any)[2]).toBeGreaterThanOrEqual(started)
   })
 
@@ -206,11 +211,12 @@ describe('main', () => {
     expect(deps.run.mock.calls[0][2]).toEqual(['destroy', '--force'])
   })
 
-  test('a destroy that fails after its retry reports nothing and fails', async () => {
+  test('a destroy that fails after its retry reports nothing, deletes no log group, and fails', async () => {
     const { deps, env } = setup(['CREATE_COMPLETE', deleted('DELETE_FAILED', 1), deleted('DELETE_FAILED', 2)], [1, 1])
     await expect(cli.main(['destroy'], env, deps)).resolves.toBe(1)
     expect(deps.run).toHaveBeenCalledTimes(2)
     expect(deps.report).not.toHaveBeenCalled()
+    expect(deps.clean_logs).not.toHaveBeenCalled()
   })
 
   test('destroy of a stack an earlier destroy left DELETE_FAILED starts from that deletion time', async () => {
@@ -277,13 +283,18 @@ describe('what a destroy left in the account', () => {
   })
 
   test('nothing', async () => {
-    await cli.report_kept(REGION, ACCOUNT, started, clients({}))
+    await cli.report_kept(REGION, ACCOUNT, started, [], clients({}))
     expect(printed()).toContain('the stack is deleted, and no Garnet data is left in the account.')
   })
 
+  test('a log group that could not be deleted is still in the account', async () => {
+    await cli.report_kept(REGION, ACCOUNT, started, ['Log group /aws/rds/proxy/garnet-proxy-rds (could not delete it: AccessDeniedException)'], clients({}))
+    expect(printed()).toContain('Still in the account:\n  - Log group /aws/rds/proxy/garnet-proxy-rds (could not delete it: AccessDeniedException)')
+    expect(printed()).not.toContain('no Garnet data is left')
+  })
 
   test('a default destroy: snapshot, buckets, workgroup and database, and how to delete them next time', async () => {
-    await cli.report_kept(REGION, ACCOUNT, started, clients({ snapshots: [snapshot(20)], buckets: { [LAKE]: 'kept', [ATHENA]: 'kept' }, workgroup: true, database: true }))
+    await cli.report_kept(REGION, ACCOUNT, started, [], clients({ snapshots: [snapshot(20)], buckets: { [LAKE]: 'kept', [ATHENA]: 'kept' }, workgroup: true, database: true }))
     const out = printed()
     expect(out).toContain('garnet-snap-20 (1 GiB, taken by this destroy)')
     expect(out).toContain(`aws rds delete-db-cluster-snapshot --region ${REGION} --db-cluster-snapshot-identifier garnet-snap-20`)
@@ -292,7 +303,7 @@ describe('what a destroy left in the account', () => {
   })
 
   test('destroy_data that ran out of time: S3 is emptying the buckets, nothing about destroy_data being false', async () => {
-    await cli.report_kept(REGION, ACCOUNT, started, clients({ buckets: { [LAKE]: 'expiring', [ATHENA]: 'expiring' } }))
+    await cli.report_kept(REGION, ACCOUNT, started, [], clients({ buckets: { [LAKE]: 'expiring', [ATHENA]: 'expiring' } }))
     const out = printed()
     expect(out).toContain(`Bucket ${LAKE}, too large to empty during the destroy. S3 deletes its objects within a few days. Then delete the empty bucket:\n    aws s3 rb s3://${LAKE} --region ${REGION}`)
     expect(out).toContain(`aws s3 rb s3://${ATHENA} --region ${REGION}`)
@@ -301,14 +312,14 @@ describe('what a destroy left in the account', () => {
   })
 
   test('a snapshot from an earlier destroy is listed with its date, and proves nothing about this one', async () => {
-    await cli.report_kept(REGION, ACCOUNT, started, clients({ snapshots: [snapshot(-3000)] }))
+    await cli.report_kept(REGION, ACCOUNT, started, [], clients({ snapshots: [snapshot(-3000)] }))
     const out = printed()
     expect(out).toContain('garnet-snap--3000 (1 GiB, from an earlier destroy, 2026-11-14T08:00:00.000Z)')
     expect(out).not.toContain('destroy_data is false')
   })
 
   test('what it may not read is said, not taken as deleted', async () => {
-    await cli.report_kept(REGION, ACCOUNT, started, clients({ deny: ['rds', 's3', 'athena', 'glue'] }))
+    await cli.report_kept(REGION, ACCOUNT, started, [], clients({ deny: ['rds', 's3', 'athena', 'glue'] }))
     const out = printed()
     expect(out).toContain('Could not list Aurora snapshots (AccessDenied)')
     expect(out).toContain(`Could not check bucket ${LAKE} (AccessDenied)`)
@@ -332,3 +343,80 @@ describe('what a destroy left in the account', () => {
   })
 })
 
+describe('log groups a destroy leaves', () => {
+  const ROOT = STACK_ID
+  const COMMON = `arn:aws:cloudformation:${REGION}:${ACCOUNT}:stack/Garnet-CommonContructs-WK/1a`
+  const IOT = `arn:aws:cloudformation:${REGION}:${ACCOUNT}:stack/Garnet-GarnetIoT-1DJ/2b`
+  const resource = (ResourceType: string, PhysicalResourceId: string, ResourceStatus = 'DELETE_COMPLETE') => ({ ResourceType, PhysicalResourceId, ResourceStatus })
+  // As CloudFormation lists a deleted stack by id: every resource with its physical id and final status
+  const pages: Record<string, any[]> = {
+    [ROOT]: [{ StackResourceSummaries: [resource('AWS::CloudFormation::Stack', COMMON), resource('AWS::CloudFormation::Stack', IOT),
+      resource('AWS::Lambda::Function', 'garnet-utils-vpc-release-lambda')] }],
+    [COMMON]: [
+      { StackResourceSummaries: [resource('AWS::Lambda::Function', 'Garnet-CommonContructs-WK-CustomVpcRestrictDefault-wKil93YPE4zn'),
+        resource('AWS::RDS::DBProxy', 'garnet-proxy-rds')], NextToken: 'page-2' },
+      { StackResourceSummaries: [resource('AWS::ECS::Cluster', 'garnet-broker-cluster'), resource('AWS::S3::Bucket', 'garnet-bucket'),
+        resource('AWS::Logs::LogGroup', 'Garnet-CommonContructs-WK-UtilsLambdaAzFunctionLogs-0AU1')] }
+    ],
+    [IOT]: [{ StackResourceSummaries: [resource('AWS::Logs::LogGroup', 'Garnet-GarnetIoT-1DJ-GarnetIoTEventConfigLogs79505643-aKew'),
+      // Kept by CloudFormation: still in use, never deleted here
+      resource('AWS::Logs::LogGroup', 'Garnet-GarnetIoT-1DJ-KeptLogs', 'DELETE_SKIPPED')] }]
+  }
+  const cloudformation_by_id = (deny = false) => ({
+    async send(cmd: any) {
+      if (!(cmd instanceof ListStackResourcesCommand)) throw new Error(`unexpected ${cmd.constructor.name}`)
+      if (deny) throw aws_error('AccessDenied', 'not authorized to perform: cloudformation:ListStackResources', 403)
+      const stack_pages = pages[cmd.input.StackName]
+      return stack_pages[cmd.input.NextToken ? Number(cmd.input.NextToken.split('-')[1]) - 1 : 0]
+    }
+  })
+  // The log groups in the account, and an error to answer for some of them
+  const logs = (existing: string[], failures: Record<string, Error[]> = {}) => {
+    const deleted: string[] = []
+    const asked: string[] = []
+    return {
+      deleted, asked,
+      async send(cmd: any) {
+        if (!(cmd instanceof DeleteLogGroupCommand)) throw new Error(`unexpected ${cmd.constructor.name}`)
+        const name = cmd.input.logGroupName
+        asked.push(name)
+        const failure = (failures[name] || []).shift()
+        if (failure) throw failure
+        if (!existing.includes(name)) throw aws_error('ResourceNotFoundException', 'The specified log group does not exist.', 400)
+        existing.splice(existing.indexOf(name), 1)
+        deleted.push(name)
+        return {}
+      }
+    }
+  }
+  // The three log groups every destroy of the release tests left, and the one a custom resource recreated
+  const left_by_destroy = ['/aws/ecs/containerinsights/garnet-broker-cluster/performance',
+    '/aws/lambda/Garnet-CommonContructs-WK-CustomVpcRestrictDefault-wKil93YPE4zn', '/aws/rds/proxy/garnet-proxy-rds',
+    'Garnet-GarnetIoT-1DJ-GarnetIoTEventConfigLogs79505643-aKew']
+
+  test('deletes the log groups AWS services created for the resources of the deleted stack, nested stacks included', async () => {
+    const cwl = logs([...left_by_destroy, '/aws/lambda/someone-else', 'Garnet-GarnetIoT-1DJ-KeptLogs'])
+    await expect(cli.delete_log_groups(REGION, ROOT, { cloudformation: cloudformation_by_id(), logs: cwl })).resolves.toEqual([])
+    expect(cwl.deleted.sort()).toEqual([...left_by_destroy].sort())
+    // Only names derived from the stack's own resources are ever asked for
+    expect(cwl.asked.sort()).toEqual([...left_by_destroy, '/aws/lambda/garnet-utils-vpc-release-lambda',
+      'Garnet-CommonContructs-WK-UtilsLambdaAzFunctionLogs-0AU1'].sort())
+    expect(printed()).toContain('deleted 4 log groups that AWS services created outside the stack:\n  - ')
+  })
+
+  test('a throttled deletion is tried again, and a refused one is said', async () => {
+    const throttled = aws_error('ThrottlingException', 'Rate exceeded', 400)
+    const denied = aws_error('AccessDeniedException', 'not authorized to perform: logs:DeleteLogGroup', 400)
+    const cwl = logs([...left_by_destroy], { '/aws/rds/proxy/garnet-proxy-rds': [throttled], '/aws/ecs/containerinsights/garnet-broker-cluster/performance': [denied] })
+    await expect(cli.delete_log_groups(REGION, ROOT, { cloudformation: cloudformation_by_id(), logs: cwl }))
+      .resolves.toEqual(['Log group /aws/ecs/containerinsights/garnet-broker-cluster/performance (could not delete it: AccessDeniedException)'])
+    expect(cwl.deleted).toContain('/aws/rds/proxy/garnet-proxy-rds')
+  }, 10000)
+
+  test('a deleted stack it may not list is said, not taken as leaving nothing', async () => {
+    const cwl = logs([...left_by_destroy])
+    await expect(cli.delete_log_groups(REGION, ROOT, { cloudformation: cloudformation_by_id(true), logs: cwl }))
+      .resolves.toEqual(['Could not list the resources of the deleted stack, to find the log groups it leaves (AccessDenied)'])
+    expect(cwl.asked).toEqual([])
+  })
+})

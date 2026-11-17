@@ -51,3 +51,31 @@ describe('stack deletion order', () => {
     }
   })
 })
+
+// CloudFormation deletes what the stack owns. A function without a log group in
+// the stack logs into /aws/lambda/<name>, which Lambda creates and nothing deletes
+describe('what a stack deletion leaves', () => {
+  const all = { Garnet: root_resources, ...templates }
+
+  test('every Garnet function logs into a log group of its own stack', () => {
+    const outside: string[] = []
+    for (const [stack, resources] of Object.entries(all)) {
+      for (const [id, r] of Object.entries(resources)) {
+        if (r.Type !== 'AWS::Lambda::Function') continue
+        const group = r.Properties.LoggingConfig?.LogGroup?.Ref
+        if (group && resources[group]?.Type === 'AWS::Logs::LogGroup') continue
+        outside.push(`${stack}/${id}`)
+      }
+    }
+    // The handler CDK adds to the VPC to empty its default security group takes no
+    // log group: scripts/garnet-cdk.js deletes its log group after the destroy
+    expect(outside).toHaveLength(1)
+    expect(outside[0]).toMatch(/^CommonContructs\/CustomVpcRestrictDefaultSGCustomResourceProviderHandler/)
+  })
+
+  test('every log group is deleted with the stack', () => {
+    const groups = Object.values(all).flatMap(resources => Object.values(resources).filter(r => r.Type === 'AWS::Logs::LogGroup'))
+    expect(groups.length).toBeGreaterThan(30)
+    expect(groups.filter(g => g.DeletionPolicy !== 'Delete')).toEqual([])
+  })
+})
