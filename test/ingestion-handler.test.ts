@@ -136,6 +136,87 @@ describe('ingestion updateContextBroker handler', () => {
     expect(result.batchItemFailures).toEqual([{ itemIdentifier: 'ctx' }])
   })
 
+  // Scorpio's answer when it rejects entities, measured on a live broker for an
+  // entity with a null property value: HTTP 207 and the reason per entity
+  const multi_status = (success: string[], rejected: string[]) => ({
+    status: 207,
+    data: {
+      ...(success.length ? { success } : {}),
+      errors: rejected.map(entityId => ({
+        entityId,
+        error: { type: 'https://uri.etsi.org/ngsi-ld/errors/BadRequestData', title: 'Bad Request Data.', detail: 'null values are not allowed in NGSI-LD', status: 400 }
+      }))
+    }
+  })
+
+  it('reports exactly the records whose entity the broker rejected in a 207', async () => {
+    post.mockResolvedValue(multi_status(['urn:ngsi-ld:Device:1', 'urn:ngsi-ld:Device:3'], ['urn:ngsi-ld:Device:2']))
+    const event = {
+      Records: [
+        record('m1', entity('urn:ngsi-ld:Device:1')),
+        record('m2', entity('urn:ngsi-ld:Device:2')),
+        record('m3', entity('urn:ngsi-ld:Device:3'))
+      ]
+    }
+
+    const result = await load_handler()(event, {})
+
+    expect(result.batchItemFailures).toEqual([{ itemIdentifier: 'm2' }])
+  })
+
+  it('reports every record when the broker rejected all of them, which is still a 207', async () => {
+    post.mockResolvedValue(multi_status([], ['urn:ngsi-ld:Device:1', 'urn:ngsi-ld:Device:2']))
+    const event = {
+      Records: [
+        record('m1', entity('urn:ngsi-ld:Device:1')),
+        record('m2', entity('urn:ngsi-ld:Device:2'))
+      ]
+    }
+
+    const result = await load_handler()(event, {})
+
+    expect(result.batchItemFailures).toEqual([{ itemIdentifier: 'm1' }, { itemIdentifier: 'm2' }])
+  })
+
+  it('reports both messages that carry a rejected entity id', async () => {
+    post.mockResolvedValue(multi_status([], ['urn:ngsi-ld:Device:1']))
+    const event = {
+      Records: [
+        record('m1', entity('urn:ngsi-ld:Device:1')),
+        record('m1-again', entity('urn:ngsi-ld:Device:1')),
+        record('m2', entity('urn:ngsi-ld:Device:2'))
+      ]
+    }
+
+    const result = await load_handler()(event, {})
+
+    expect(result.batchItemFailures).toEqual([{ itemIdentifier: 'm1' }, { itemIdentifier: 'm1-again' }])
+  })
+
+  it('retries the whole sub-batch when a rejection names no entity of it', async () => {
+    post.mockResolvedValue(multi_status([], ['urn:ngsi-ld:Device:unknown']))
+    const event = {
+      Records: [
+        record('m1', entity('urn:ngsi-ld:Device:1')),
+        record('m2', entity('urn:ngsi-ld:Device:2'))
+      ]
+    }
+
+    const result = await load_handler()(event, {})
+
+    expect(result.batchItemFailures).toEqual([{ itemIdentifier: 'm1' }, { itemIdentifier: 'm2' }])
+  })
+
+  it.each([
+    ['201 Created', { status: 201, data: ['urn:ngsi-ld:Device:1'] }],
+    ['204 No Content', { status: 204, data: '' }],
+  ])('reports nothing for %s', async (_label, response) => {
+    post.mockResolvedValue(response)
+    const result = await load_handler()({ Records: [record('m1', entity('urn:ngsi-ld:Device:1'))] }, {})
+
+    expect(result).toEqual({ batchItemFailures: [] })
+  })
+
   it('makes no broker call for an empty batch', async () => {
     const result = await load_handler()({ Records: [] }, {})
 
@@ -143,3 +224,5 @@ describe('ingestion updateContextBroker handler', () => {
     expect(post).not.toHaveBeenCalled()
   })
 })
+
+export {}
