@@ -13,6 +13,8 @@ let glue_calls: string[]
 let s3_failure: Error | undefined
 // Errors to throw, per S3 operation, one per call
 let s3_failures: Record<string, Error[]>
+// An object written to a bucket after it was listed empty, just before DeleteBucket
+let late_writes: Record<string, string>
 
 const command = (op: string) => class { op = op; constructor(public input: any) {} }
 
@@ -42,7 +44,10 @@ jest.mock('@aws-sdk/client-s3', () => ({
         return {}
       }
       if (op === 'DeleteBucket') {
-        if (objects.length) throw new Error('BucketNotEmpty')
+        if (late_writes[input.Bucket]) { objects.push(late_writes[input.Bucket]); delete late_writes[input.Bucket] }
+        // What S3 answers, measured with the SDK
+        if (objects.length) throw Object.assign(new Error('The bucket you tried to delete is not empty'),
+          { name: 'BucketNotEmpty', Code: 'BucketNotEmpty', $metadata: { httpStatusCode: 409 } })
         delete buckets[input.Bucket]
         return {}
       }
@@ -95,6 +100,7 @@ beforeEach(() => {
   glue_calls = []
   s3_failure = undefined
   s3_failures = {}
+  late_writes = {}
 })
 
 afterEach(() => jest.restoreAllMocks())
@@ -149,6 +155,19 @@ describe('data lake buckets on stack deletion', () => {
     const results: boolean[] = []
     for (let i = 0; i < 50 && !results.includes(true); i++) results.push((await is_complete({ RequestType: 'Delete', ...response })).IsComplete)
     expect(results.slice(0, 5)).toEqual([false, false, false, false, false])
+    expect(buckets).toEqual({})
+    expect(lifecycle).toEqual({})
+  })
+
+  // A Firehose stream being deleted may still deliver what it buffered, and anything
+  // else writing to the lake can too: S3 then answers DeleteBucket with 409
+  // BucketNotEmpty, and the next listing finds the object
+  test('an object written after the bucket was listed empty is purged on the next check', async () => {
+    late_writes = { [LAKE]: 'type=Thing/late' }
+    const response = await on_event({ RequestType: 'Delete', StackId: 'arn:stack' })
+    const results: boolean[] = []
+    for (let i = 0; i < 50 && !results.includes(true); i++) results.push((await is_complete({ RequestType: 'Delete', ...response })).IsComplete)
+    expect(results[0]).toBe(false)
     expect(buckets).toEqual({})
     expect(lifecycle).toEqual({})
   })
