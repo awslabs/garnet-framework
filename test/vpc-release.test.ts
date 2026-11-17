@@ -9,6 +9,11 @@ let updated: string[]
 // How many Lambda interfaces each successive look at the group finds
 let held: number[]
 let looks: number
+// ListFunctions pages, when a test needs more than one
+let pages: any[][] | undefined
+// Tag lookups running at the same time, and the most seen
+let in_flight = 0
+let most_in_flight = 0
 
 const command = (op: string) => class { op = op; constructor(public input: any) {} }
 
@@ -22,9 +27,17 @@ jest.mock('@aws-sdk/client-lambda', () => ({
   ...Object.fromEntries(['ListFunctions', 'ListTags', 'UpdateFunctionConfiguration', 'GetFunctionConfiguration'].map(op => [`${op}Command`, command(op)])),
   LambdaClient: class {
     async send({ op, input }: any) {
-      if (op === 'ListFunctions') return { Functions: functions }
+      if (op === 'ListFunctions') {
+        if (!pages) return { Functions: functions }
+        const i = input.Marker ? Number(input.Marker) : 0
+        return { Functions: pages[i], NextMarker: i + 1 < pages.length ? String(i + 1) : undefined }
+      }
       if (op === 'ListTags') {
-        const fn = functions.find(f => f.FunctionArn === input.Resource)!
+        in_flight++
+        most_in_flight = Math.max(most_in_flight, in_flight)
+        await new Promise(r => setImmediate(r))
+        in_flight--
+        const fn = (pages ? pages.flat() : functions).find(f => f.FunctionArn === input.Resource)!
         if (fn.tag === 'denied') throw Object.assign(new Error('denied'), { name: 'AccessDeniedException' })
         return { Tags: fn.tag ? { 'aws:cloudformation:stack-name': fn.tag } : {} }
       }
@@ -63,6 +76,8 @@ describe('VPC release on stack deletion', () => {
     updated = []
     held = [0]
     looks = 0
+    pages = undefined
+    most_in_flight = 0
     functions = [
       fn('garnet-api-version-lambda', 'vpc-garnet', 'Garnet-GarnetApi-1F8BKW5KFB6OG'),
       fn('garnet-ingestion-update-broker-lambda', 'vpc-garnet', 'Garnet-GarnetIngestion-10PDP36C6V9KZ'),
@@ -107,6 +122,24 @@ describe('VPC release on stack deletion', () => {
     await run('Create')
     await run('Update')
     expect(updated).toEqual([])
+  })
+
+  const garnet = (n: number, page: number) => Array.from({ length: n }, (_, i) => fn(`garnet-f${page}-${i}`, 'vpc-garnet', 'Garnet-GarnetIoT-130M7SUA2CO3G'))
+
+  test('reads every page of functions, looking up a few tags at a time', async () => {
+    pages = [[...garnet(12, 0), fn('customer-a', 'vpc-garnet', 'CustomerStack')], garnet(3, 1), [fn('elsewhere', 'vpc-other', 'X')]]
+    await run('Delete')
+    expect(updated).toHaveLength(15)
+    expect(most_in_flight).toBeGreaterThan(1)
+    expect(most_in_flight).toBeLessThanOrEqual(5)
+  })
+
+  // The listing is bounded too: past the deadline the Lambda timeout would fail the deletion
+  test('stops listing at its deadline, and detaches what it found', async () => {
+    process.env.WAIT_MS = '0'
+    pages = [garnet(2, 0), garnet(2, 1)]
+    await expect(run('Delete')).resolves.toEqual({})
+    expect(updated.sort()).toEqual(['garnet-f0-0', 'garnet-f0-1'])
   })
 })
 
