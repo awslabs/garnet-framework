@@ -130,9 +130,32 @@ describe('Lambda network interface sweep', () => {
     expect(deleted).toEqual(['eni-orphan-1'])
   })
 
-  test('an EC2 failure to list the interfaces never fails the stack deletion', async () => {
-    ec2_failure = Object.assign(new Error('denied'), { name: 'UnauthorizedOperation' })
-    await expect(sweep()).resolves.toBe(true)
+  // Taking a failed listing for an empty one would let CloudFormation delete the
+  // group with the interfaces still in it, and nothing would sweep them on the next
+  // deletion
+  test('a failure to list the interfaces is tried again, and the sweep carries on once EC2 answers', async () => {
+    const { onEvent, isComplete } = handlers()
+    const response = await onEvent({ RequestType: 'Delete', StackId: 'arn:stack' })
+    ec2_failure = Object.assign(new Error('Request limit exceeded.'), { name: 'RequestLimitExceeded' })
+    await expect(isComplete({ RequestType: 'Delete', ...response })).resolves.toEqual({ IsComplete: false })
+    await expect(isComplete({ RequestType: 'Delete', ...response })).resolves.toEqual({ IsComplete: false })
+    expect(deleted).toEqual([])
+    ec2_failure = undefined
+    let done = false
+    for (let i = 0; i < 5 && !done; i++) done = (await isComplete({ RequestType: 'Delete', ...response })).IsComplete
+    expect(done).toBe(true)
+    expect(deleted.sort()).toEqual(['eni-orphan-1', 'eni-orphan-2'])
+  })
+
+  test('past the deadline, a failure to list the interfaces fails the deletion with the error, so deleting the stack again sweeps again', async () => {
+    process.env.DEADLINE_MS = '0'
+    const { onEvent, isComplete } = handlers()
+    const response = await onEvent({ RequestType: 'Delete', StackId: 'arn:stack' })
+    ec2_failure = Object.assign(new Error('Request limit exceeded.'), { name: 'RequestLimitExceeded' })
+    await new Promise(r => setTimeout(r, 5))
+    await expect(isComplete({ RequestType: 'Delete', ...response })).rejects.toThrow(
+      'Could not list the Lambda network interfaces in sg-lambda for 0 minutes (RequestLimitExceeded: Request limit exceeded.). ' +
+      'Delete the stack again to sweep again')
   })
 
   test('an interface Lambda deletes first counts as deleted', async () => {
