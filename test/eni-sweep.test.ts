@@ -8,6 +8,7 @@ let stack_status: string
 let interfaces: { NetworkInterfaceId: string, Status: string, Description: string, groups: string[] }[]
 let deleted: string[]
 let ec2_failure: Error | undefined
+let delete_failure: Error | undefined
 
 const command = (op: string) => class { op = op; constructor(public input: any) {} }
 
@@ -26,6 +27,7 @@ jest.mock('@aws-sdk/client-ec2', () => ({
         const group = input.Filters.find((f: any) => f.Name === 'group-id').Values[0]
         return { NetworkInterfaces: interfaces.filter(n => n.groups.includes(group)) }
       }
+      if (delete_failure) throw delete_failure
       deleted.push(input.NetworkInterfaceId)
       interfaces = interfaces.filter(n => n.NetworkInterfaceId !== input.NetworkInterfaceId)
       return {}
@@ -58,6 +60,7 @@ beforeEach(() => {
   stack_status = 'DELETE_IN_PROGRESS'
   deleted = []
   ec2_failure = undefined
+  delete_failure = undefined
   interfaces = [
     eni('eni-orphan-1', 'available'),
     eni('eni-orphan-2', 'available'),
@@ -98,18 +101,60 @@ describe('Lambda network interface sweep', () => {
     expect(deleted).toEqual([])
   })
 
-  test('past the deadline it lets the deletion carry on', async () => {
+  // A failed resource stays in the stack, and the next deletion of the stack runs
+  // it again. Completing would leave the security group to fail on its own, and
+  // a second deletion would only retry the group
+  test('past the deadline it fails, naming the interfaces Lambda still holds, so deleting the stack again sweeps again', async () => {
     process.env.DEADLINE_MS = '0'
-    interfaces = [eni('eni-held', 'in-use')]
+    interfaces = [eni('eni-held', 'in-use'), eni('eni-orphan-1', 'available')]
+    const { onEvent, isComplete } = handlers()
+    const response = await onEvent({ RequestType: 'Delete', StackId: 'arn:stack' })
+    await new Promise(r => setTimeout(r, 5))
+    await expect(isComplete({ RequestType: 'Delete', ...response }))
+      .rejects.toThrow('1 Lambda network interface is still in sg-lambda after 0 minutes: eni-held (in-use). Delete the stack again to keep waiting for them')
+    expect(deleted).toEqual(['eni-orphan-1'])
+
+    // The next deletion starts a new wait, and ends once Lambda has let go
+    const again = await onEvent({ RequestType: 'Delete', StackId: 'arn:stack' })
+    interfaces = []
+    await expect(isComplete({ RequestType: 'Delete', ...again })).resolves.toEqual({ IsComplete: true })
+  })
+
+  test('past the deadline, interfaces it can delete are deleted and the deletion carries on', async () => {
+    process.env.DEADLINE_MS = '0'
+    interfaces = [eni('eni-orphan-1', 'available')]
+    const { onEvent, isComplete } = handlers()
+    const response = await onEvent({ RequestType: 'Delete', StackId: 'arn:stack' })
+    await new Promise(r => setTimeout(r, 5))
+    await expect(isComplete({ RequestType: 'Delete', ...response })).resolves.toEqual({ IsComplete: true })
+    expect(deleted).toEqual(['eni-orphan-1'])
+  })
+
+  test('an EC2 failure to list the interfaces never fails the stack deletion', async () => {
+    ec2_failure = Object.assign(new Error('denied'), { name: 'UnauthorizedOperation' })
+    await expect(sweep()).resolves.toBe(true)
+  })
+
+  test('an interface Lambda deletes first counts as deleted', async () => {
+    delete_failure = Object.assign(new Error('gone'), { name: 'InvalidNetworkInterfaceID.NotFound' })
+    interfaces = [eni('eni-orphan-1', 'available')]
+    process.env.DEADLINE_MS = '0'
     const { onEvent, isComplete } = handlers()
     const response = await onEvent({ RequestType: 'Delete', StackId: 'arn:stack' })
     await new Promise(r => setTimeout(r, 5))
     await expect(isComplete({ RequestType: 'Delete', ...response })).resolves.toEqual({ IsComplete: true })
   })
 
-  test('an EC2 failure never fails the stack deletion', async () => {
-    ec2_failure = Object.assign(new Error('denied'), { name: 'UnauthorizedOperation' })
-    await expect(sweep()).resolves.toBe(true)
+  test('past the deadline, an interface it may not delete fails the deletion, with the reason and a short list', async () => {
+    delete_failure = Object.assign(new Error('denied'), { name: 'UnauthorizedOperation' })
+    interfaces = Array.from({ length: 12 }, (_, i) => eni(`eni-${i}`, 'available'))
+    process.env.DEADLINE_MS = '0'
+    const { onEvent, isComplete } = handlers()
+    const response = await onEvent({ RequestType: 'Delete', StackId: 'arn:stack' })
+    await new Promise(r => setTimeout(r, 5))
+    const error = await isComplete({ RequestType: 'Delete', ...response }).catch((e: Error) => e)
+    expect(error.message).toMatch(/^12 Lambda network interfaces are still in sg-lambda after 0 minutes: eni-0 \(available, UnauthorizedOperation\), .*eni-9 \(available, UnauthorizedOperation\) and 2 more\. /)
+    expect(error.message.length).toBeLessThan(1024)
   })
 })
 
