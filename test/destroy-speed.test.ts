@@ -8,11 +8,11 @@
  * that is deleted last.
  */
 
-import { App } from 'aws-cdk-lib'
+import { garnet_app } from './garnet-app'
 import { Template } from 'aws-cdk-lib/assertions'
 import { GarnetStack } from '../lib/garnet-stack'
 
-const app = new App()
+const app = garnet_app()
 const root = new GarnetStack(app, 'Garnet', { stackName: 'Garnet', env: { region: 'us-east-1', account: '111111111111' } })
 const root_resources = Template.fromStack(root).toJSON().Resources as Record<string, any>
 const nested = root.node.children.filter((c: any) => c.nestedStackResource) as any[]

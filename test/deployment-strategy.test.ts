@@ -7,7 +7,8 @@
  * actually reads at deploy time.
  */
 
-import { App, Stack } from 'aws-cdk-lib'
+import { Stack } from 'aws-cdk-lib'
+import { garnet_app } from './garnet-app'
 import { Template, Match } from 'aws-cdk-lib/assertions'
 
 const CONFIG_PATH = require.resolve('../configuration')
@@ -48,7 +49,7 @@ const synth_broker = (architecture: 'concentrated' | 'distributed', strategy: St
   const { SecurityGroup } = require('aws-cdk-lib/aws-ec2')
   const { CfnDeliveryStream } = require('aws-cdk-lib/aws-kinesisfirehose')
 
-  const app = new App()
+  const app = garnet_app()
   const stack = new Stack(app, 'TestStack', { env: { region: 'us-east-1', account: '111111111111' } })
   const vpc = new Vpc(stack, 'Vpc', { maxAzs: 2 })
   const sg_proxy = new SecurityGroup(stack, 'SgProxy', { vpc })

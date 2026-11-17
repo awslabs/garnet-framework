@@ -114,10 +114,10 @@ describe('Lambda network interface sweep', () => {
 })
 
 describe('Lambda network interface sweep in the synthesized template', () => {
-  const { App } = require('aws-cdk-lib')
+  const { garnet_app } = require('./garnet-app')
   const { Template } = require('aws-cdk-lib/assertions')
   const { GarnetStack } = require('../lib/garnet-stack')
-  const root = new GarnetStack(new App(), 'Garnet', { stackName: 'Garnet', env: { region: 'us-east-1', account: '111111111111' } })
+  const root = new GarnetStack(garnet_app(), 'Garnet', { stackName: 'Garnet', env: { region: 'us-east-1', account: '111111111111' } })
   const common = root.node.children.find((c: any) => c.node.id === 'CommonContructs')
   const resources = Template.fromStack(common).toJSON().Resources as Record<string, any>
   const group = Object.keys(resources).find(id => resources[id].Properties?.GroupName === 'garnet-lambda-sg')!

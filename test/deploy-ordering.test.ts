@@ -10,7 +10,8 @@
  * consumer is removed while its permissions still exist.
  */
 
-import { App, Stack } from 'aws-cdk-lib'
+import { Stack } from 'aws-cdk-lib'
+import { garnet_app } from './garnet-app'
 import { Template } from 'aws-cdk-lib/assertions'
 import { Vpc } from 'aws-cdk-lib/aws-ec2'
 import { GarnetLake } from '../lib/stacks/garnet-lake/garnet-lake-stack'
@@ -53,7 +54,7 @@ const find = (resources: Resources, type: string, id_part: string) => {
   return ids[0]
 }
 
-const app = new App()
+const app = garnet_app()
 const parent = new Stack(app, 'Parent', { env: { region: 'us-east-1', account: '111111111111' } })
 const lake = new GarnetLake(parent, 'GarnetLake', {})
 const vpc = new Vpc(parent, 'Vpc', { maxAzs: 2 })

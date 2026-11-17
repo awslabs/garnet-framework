@@ -164,12 +164,13 @@ describe('destroy_data in the synthesized template', () => {
     jest.resetModules()
     const real = jest.requireActual<any>('../configuration')
     jest.doMock(require.resolve('../configuration'), () => ({ Parameters: { ...real.Parameters, destroy_data } }))
-    const { App, Stack } = require('aws-cdk-lib')
+    const { Stack } = require('aws-cdk-lib')
+    const { garnet_app } = require('./garnet-app')
     const { Template } = require('aws-cdk-lib/assertions')
     const { Vpc, SubnetType } = require('aws-cdk-lib/aws-ec2')
     const { GarnetLake } = require('../lib/stacks/garnet-lake/garnet-lake-stack')
     const { GarnetScorpioDatabase } = require('../lib/stacks/garnet-scorpio/database/database-construct')
-    const stack = new Stack(new App(), 'Test', { env: { region: 'us-east-1', account: '111111111111' } })
+    const stack = new Stack(garnet_app(), 'Test', { env: { region: 'us-east-1', account: '111111111111' } })
     const lake = new GarnetLake(stack, 'GarnetLake', {})
     new GarnetScorpioDatabase(stack, 'Database', { vpc: new Vpc(stack, 'Vpc', { maxAzs: 2, subnetConfiguration: [
       { name: 'public', subnetType: SubnetType.PUBLIC }, { name: 'isolated', subnetType: SubnetType.PRIVATE_ISOLATED }] }),
