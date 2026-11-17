@@ -385,10 +385,13 @@ describe('log groups a destroy leaves', () => {
       // Kept by CloudFormation: still in use, never deleted here
       resource('AWS::Logs::LogGroup', 'Garnet-GarnetIoT-1DJ-KeptLogs', 'DELETE_SKIPPED')] }]
   }
-  const cloudformation_by_id = (deny = false) => ({
+  // `deny`: every stack, or the ids of the stacks it may not list
+  const cloudformation_by_id = (deny: boolean | string[] = false) => ({
     async send(cmd: any) {
       if (!(cmd instanceof ListStackResourcesCommand)) throw new Error(`unexpected ${cmd.constructor.name}`)
-      if (deny) throw aws_error('AccessDenied', 'not authorized to perform: cloudformation:ListStackResources', 403)
+      if (deny === true || (Array.isArray(deny) && deny.includes(cmd.input.StackName))) {
+        throw aws_error('AccessDenied', 'not authorized to perform: cloudformation:ListStackResources', 403)
+      }
       const stack_pages = pages[cmd.input.StackName]
       return stack_pages[cmd.input.NextToken ? Number(cmd.input.NextToken.split('-')[1]) - 1 : 0]
     }
@@ -435,6 +438,13 @@ describe('log groups a destroy leaves', () => {
       .resolves.toEqual(['Log group /aws/ecs/containerinsights/garnet-broker-cluster/performance (could not delete it: AccessDeniedException)'])
     expect(cwl.deleted).toContain('/aws/rds/proxy/garnet-proxy-rds')
   }, 10000)
+
+  test('a nested stack it may not list is said, and the log groups found in the others are still deleted', async () => {
+    const cwl = logs([...left_by_destroy])
+    await expect(cli.delete_log_groups(REGION, ROOT, { cloudformation: cloudformation_by_id([IOT]), logs: cwl }))
+      .resolves.toEqual(['Could not list the resources of the nested stack Garnet-GarnetIoT-1DJ, to find the log groups it leaves (AccessDenied)'])
+    expect(cwl.deleted.sort()).toEqual(left_by_destroy.filter(n => !n.startsWith('Garnet-GarnetIoT')).sort())
+  })
 
   test('a deleted stack it may not list is said, not taken as leaving nothing', async () => {
     const cwl = logs([...left_by_destroy])

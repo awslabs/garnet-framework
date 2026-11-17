@@ -158,13 +158,25 @@ const SERVICE_LOG_GROUPS = {
   'AWS::ECS::Cluster': name => `/aws/ecs/containerinsights/${name}/performance`
 }
 
-/** Read from the deleted stack and its nested stacks, which CloudFormation keeps listing by id. */
+/**
+ * Read from the deleted stack and its nested stacks, which CloudFormation keeps
+ * listing by id. A stack it cannot list goes in `unlisted`, and the others are
+ * still read: one failed listing does not lose the log groups found elsewhere.
+ */
 const log_groups_of = async (cfn, stack_id) => {
   const names = new Set()
+  const unlisted = []
   const visit = async (id, depth) => {
     let NextToken
     do {
-      const page = await cfn.send(new ListStackResourcesCommand({ StackName: id, NextToken }))
+      let page
+      try {
+        page = await cfn.send(new ListStackResourcesCommand({ StackName: id, NextToken }))
+      } catch (e) {
+        const what = depth === 0 ? 'the deleted stack' : `the nested stack ${id.split('/')[1] || id}`
+        unlisted.push(`Could not list the resources of ${what}, to find the log groups it leaves (${e.name})`)
+        return
+      }
       for (const r of page.StackResourceSummaries || []) {
         if (!r.PhysicalResourceId || r.ResourceStatus !== 'DELETE_COMPLETE') continue
         if (r.ResourceType === 'AWS::CloudFormation::Stack') {
@@ -177,7 +189,7 @@ const log_groups_of = async (cfn, stack_id) => {
     } while (NextToken)
   }
   await visit(stack_id, 0)
-  return [...names]
+  return { names: [...names], unlisted }
 }
 
 /**
@@ -188,14 +200,9 @@ const log_groups_of = async (cfn, stack_id) => {
 const delete_log_groups = async (region, stack_id, clients = {}) => {
   const cfn = clients.cloudformation || new CloudFormationClient({ region })
   const logs = clients.logs || new CloudWatchLogsClient({ region })
-  let names
-  try {
-    names = await log_groups_of(cfn, stack_id)
-  } catch (e) {
-    return [`Could not list the resources of the deleted stack, to find the log groups it leaves (${e.name})`]
-  }
+  const { names, unlisted } = await log_groups_of(cfn, stack_id)
   const deleted = []
-  const left = []
+  const left = [...unlisted]
   for (const name of names) {
     for (let attempt = 1; ; attempt++) {
       try {
