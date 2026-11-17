@@ -137,12 +137,18 @@ describe('data lake buckets on stack deletion', () => {
   // The error shapes of the S3 client: $metadata.httpStatusCode carries the HTTP status
   const s3_error = (name: string, status?: number) => Object.assign(new Error(name), { name, $metadata: status ? { httpStatusCode: status } : {} })
 
+  // S3 answers a request it timed out with 400, and a conflicting operation with 409:
+  // both are 4xx, and both succeed when tried again. TimeoutError is the client's own
+  // timeout, which has no status
   test('an interrupted purge is tried again on the next check, and finishes', async () => {
-    s3_failures = { DeleteObjects: [s3_error('SlowDown', 503), s3_error('InternalError', 500)], ListObjectVersions: [s3_error('TimeoutError')] }
+    s3_failures = {
+      ListObjectVersions: [s3_error('RequestTimeout', 400), s3_error('TimeoutError')],
+      DeleteObjects: [s3_error('SlowDown', 503), s3_error('OperationAborted', 409), s3_error('InternalError', 500)]
+    }
     const response = await on_event({ RequestType: 'Delete', StackId: 'arn:stack' })
     const results: boolean[] = []
     for (let i = 0; i < 50 && !results.includes(true); i++) results.push((await is_complete({ RequestType: 'Delete', ...response })).IsComplete)
-    expect(results.slice(0, 3)).toEqual([false, false, false])
+    expect(results.slice(0, 5)).toEqual([false, false, false, false, false])
     expect(buckets).toEqual({})
     expect(lifecycle).toEqual({})
   })
