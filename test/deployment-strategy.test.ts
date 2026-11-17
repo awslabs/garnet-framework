@@ -165,6 +165,53 @@ describe('broker deployment strategy', () => {
 
       expect(names).toEqual(['garnet-broker-blue', 'garnet-broker-green'])
     })
+
+    // A request count policy is bound to one target group. After a deployment
+    // production traffic is on the other one, the policy reads zero requests and
+    // scales the broker down to its minimum
+    it('scales on CPU, never on requests per target', () => {
+      const template = synth_broker('concentrated', 'bluegreen')
+
+      const metrics = Object.values(template.findResources('AWS::ApplicationAutoScaling::ScalingPolicy'))
+        .map((p: any) => p.Properties.TargetTrackingScalingPolicyConfiguration.PredefinedMetricSpecification.PredefinedMetricType)
+
+      expect(metrics).toEqual(['ECSServiceAverageCPUUtilization'])
+    })
+  })
+
+  describe('autoscaling under rolling', () => {
+    it('keeps scaling the concentrated service on requests per target', () => {
+      const template = synth_broker('concentrated', 'rolling')
+
+      const metrics = Object.values(template.findResources('AWS::ApplicationAutoScaling::ScalingPolicy'))
+        .map((p: any) => p.Properties.TargetTrackingScalingPolicyConfiguration.PredefinedMetricSpecification.PredefinedMetricType)
+
+      expect(metrics).toEqual(['ALBRequestCountPerTarget'])
+    })
+
+    // 1.6.0 took the registry subscription manager's maximum from its minimum
+    // parameter, so it could never scale out
+    it('gives every distributed service the maximum configured for it', () => {
+      const template = synth_broker('distributed', 'rolling')
+      // The distributed parameters the synth above used (architecture.ts picks them at import)
+      const { deployment_params } = require('../architecture')
+      expect(deployment_params.registrysubscriptionmanager_autoscale_max_capacity)
+        .not.toBe(deployment_params.registrysubscriptionmanager_autoscale_min_capacity)
+      const targets = Object.values(template.findResources('AWS::ApplicationAutoScaling::ScalableTarget')) as any[]
+      const services = template.findResources('AWS::ECS::Service')
+      const service_of = (target: any) => {
+        const ref = JSON.stringify(target.Properties.ResourceId)
+        return Object.entries(services).find(([id]) => ref.includes(id))?.[1] as any
+      }
+
+      const by_name: Record<string, number> = {}
+      for (const target of targets) by_name[service_of(target).Properties.ServiceName] = target.Properties.MaxCapacity
+      const subscription_manager = Object.keys(by_name).find(n => n.includes('registry') && n.includes('subscription'))
+
+      expect(Object.keys(by_name)).toHaveLength(8)
+      expect(subscription_manager).toBeDefined()
+      expect(by_name[subscription_manager!]).toBe(deployment_params.registrysubscriptionmanager_autoscale_max_capacity)
+    })
   })
 
   // Switching strategy on a running stack. CloudFormation creates every resource

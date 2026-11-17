@@ -1243,12 +1243,16 @@ export class GarnetScorpioFargate extends Construct {
             })
         }))
 
+        // Scaled on CPU, not on requests per target as the rolling path is. A request
+        // count policy measures one target group, and every blue/green deployment moves
+        // production traffic to the other one: after the first deployment the policy
+        // would see no requests and keep the service at its minimum. The ECS guide also
+        // lists ALBRequestCountPerTarget as unsupported for blue/green deployments
         all_in_one_service.autoScaleTaskCount({
             minCapacity: deployment_params.all_autoscale_min_capacity!,
             maxCapacity: deployment_params.all_autoscale_max_capacity!
-        }).scaleOnRequestCount('RequestScaling', {
-            requestsPerTarget: deployment_params.autoscale_requests_number!,
-            targetGroup: blue_target_group,
+        }).scaleOnCpuUtilization('CpuUtilizationScaling', {
+            targetUtilizationPercent: 50,
             scaleInCooldown: Duration.seconds(10),
             scaleOutCooldown: Duration.seconds(30)
         })
