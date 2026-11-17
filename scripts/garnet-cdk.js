@@ -60,18 +60,30 @@ const describe = async (cfn, id = STACK_NAME) => {
 }
 
 /**
- * Whether the operation started at `started` is over, and how it ended.
- * Returns undefined while it is still running or cannot be told apart from an
- * earlier operation.
+ * Whether the stack was deleted again since an earlier deletion left it at
+ * `deleted_at`. DeleteStack sets DeletionTime at every call, and CloudFormation
+ * keeps it on a stack whose deletion failed. Both times come from AWS, so the
+ * local clock does not matter.
  */
-const outcome = (command, stack, started) => {
+const deleted_since = (stack, deleted_at) =>
+  Boolean(stack && stack.DeletionTime) && new Date(stack.DeletionTime).getTime() !== new Date(deleted_at).getTime()
+
+/**
+ * Whether the operation started at `started` is over, and how it ended.
+ * `deleted_at` is the DeletionTime the stack had before a destroy, if an
+ * earlier deletion failed. Returns undefined while it is still running or
+ * cannot be told apart from an earlier operation.
+ */
+const outcome = (command, stack, started, deleted_at) => {
   if (command === 'destroy') {
     // Only CloudFormation reporting DELETE_COMPLETE proves the deletion. Not
     // finding the stack proves nothing: it can also be in another region or
     // account than the one asked
     if (!stack) return undefined
     if (stack.StackStatus === 'DELETE_COMPLETE') return { ok: true, status: stack.StackStatus }
-    if (stack.StackStatus === 'DELETE_FAILED') return { ok: false, status: stack.StackStatus }
+    // Until cdk asks CloudFormation to delete the stack, a failure is the one an
+    // earlier deletion left
+    if (stack.StackStatus === 'DELETE_FAILED' && deleted_since(stack, deleted_at)) return { ok: false, status: stack.StackStatus }
     return undefined
   }
   if (!stack) return undefined
@@ -227,7 +239,7 @@ const run_cdk = async (cfn, command, args, rest, started, ref = { id: STACK_NAME
         note(`could not read the stack status (${e.name}). Still waiting`)
         continue
       }
-      const result = outcome(command, stack, started)
+      const result = outcome(command, stack, started, ref.deleted_at)
       if (!result) {
         note(`no output from cdk for ${Math.round((Date.now() - last_output) / 1000)}s. ` +
           `CloudFormation reports ${stack ? stack.StackStatus : 'no stack yet'}, still waiting`)
@@ -315,11 +327,19 @@ const destroy_until_settled = async (cfn, ref, run, retries = DESTROY_RETRIES, w
     if (stack?.StackStatus === 'DELETE_COMPLETE') return 0
     if (stack?.StackStatus !== 'DELETE_FAILED') return code
     const why = (await failures(cfn, ref.id)).map(f => `  - ${f}`).join('\n')
+    // cdk failed before CloudFormation deleted anything (credentials, synthesis):
+    // trying again fails the same way, and the failure below is an earlier one
+    if (!deleted_since(stack, ref.deleted_at)) {
+      console.error(`\ngarnet-cdk: cdk stopped before CloudFormation deleted anything. ` +
+        `The stack is still ${stack.StackStatus} from an earlier deletion:\n${why}`)
+      return code
+    }
     if (attempt >= retries) {
       console.error(`\ngarnet-cdk: the deletion failed again:\n${why}`)
       return code
     }
     console.error(`\ngarnet-cdk: the deletion failed:\n${why}\nTrying again (${attempt + 1}/${retries}).`)
+    ref.deleted_at = stack.DeletionTime
     code = await run()
   }
   return code
@@ -350,7 +370,7 @@ const main = async (argv = process.argv.slice(2), env = process.env, deps = {}) 
   const before = await describe(cfn).catch(() => null)
   const region = await cfn.config.region()
   const account = before ? before.StackId.split(':')[4] : undefined
-  const ref = { id: before ? before.StackId : STACK_NAME }
+  const ref = { id: before ? before.StackId : STACK_NAME, deleted_at: before ? before.DeletionTime : undefined }
   if (command === 'destroy' && !before) console.error(`garnet-cdk: no stack named ${STACK_NAME} in ${region}. cdk decides how this ends`)
   const args = [command, ...(command === 'destroy' && !rest.includes('--force') ? ['--force'] : []), ...rest]
 

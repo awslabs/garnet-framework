@@ -30,8 +30,16 @@ beforeEach(() => {
 afterEach(() => jest.restoreAllMocks())
 const printed = () => errors.join('\n')
 
+/**
+ * The stack after deletion attempt `n`. DeleteStack sets DeletionTime at every
+ * call, and a stack whose deletion failed keeps it (measured in us-west-2: it
+ * moved at each of three attempts, and stayed on DELETE_FAILED and DELETE_COMPLETE)
+ */
+const T0 = Date.parse('2026-11-17T08:00:00Z')
+const deleted = (StackStatus: string, n: number) => ({ StackStatus, DeletionTime: new Date(T0 + n * 60000) })
+
 /** CloudFormation answering DescribeStacks from `statuses`, one per call, the last one repeating. */
-const cloudformation = (statuses: (string | null | Error)[], events: any[] = []) => {
+const cloudformation = (statuses: (string | null | Error | ReturnType<typeof deleted>)[], events: any[] = []) => {
   const calls: string[] = []
   let i = 0
   return {
@@ -43,7 +51,7 @@ const cloudformation = (statuses: (string | null | Error)[], events: any[] = [])
         const s = statuses[Math.min(i++, statuses.length - 1)]
         if (s instanceof Error) throw s
         if (s === null) throw aws_error('ValidationError', `Stack with id ${cmd.input.StackName} does not exist`)
-        return { Stacks: [{ StackId: STACK_ID, StackName: 'Garnet', StackStatus: s }] }
+        return { Stacks: [{ StackId: STACK_ID, StackName: 'Garnet', ...(typeof s === 'string' ? { StackStatus: s } : s) }] }
       }
       if (cmd instanceof DescribeStackEventsCommand) return { StackEvents: events }
       throw new Error(`unexpected ${cmd.constructor.name}`)
@@ -93,16 +101,41 @@ describe('destroy, retried once', () => {
 
   test('a failed deletion is explained, then tried again', async () => {
     const run = runs([1, 0])
-    await expect(cli.destroy_until_settled(cloudformation(['DELETE_FAILED'], [failed_event]), { id: STACK_ID }, run, 1, 1)).resolves.toBe(0)
+    const ref: any = { id: STACK_ID }
+    await expect(cli.destroy_until_settled(cloudformation([deleted('DELETE_FAILED', 1)], [failed_event]), ref, run, 1, 1)).resolves.toBe(0)
     expect(run).toHaveBeenCalledTimes(2)
     expect(printed()).toContain('the deletion failed:\n  - GarnetApiVpcLink (AWS::ApiGatewayV2::VpcLink): Internal Failure\nTrying again (1/1).')
+    // The second run tells its own failure from the first one by the deletion time
+    expect(ref.deleted_at).toEqual(deleted('DELETE_FAILED', 1).DeletionTime)
   })
 
   test('a deletion that fails twice says why again and returns the failure', async () => {
     const run = runs([1, 1])
-    await expect(cli.destroy_until_settled(cloudformation(['DELETE_FAILED'], [failed_event]), { id: STACK_ID }, run, 1, 1)).resolves.toBe(1)
+    const cfn = cloudformation([deleted('DELETE_FAILED', 1), deleted('DELETE_FAILED', 2)], [failed_event])
+    await expect(cli.destroy_until_settled(cfn, { id: STACK_ID }, run, 1, 1)).resolves.toBe(1)
     expect(run).toHaveBeenCalledTimes(2)
     expect(printed()).toContain('the deletion failed again:\n  - GarnetApiVpcLink (AWS::ApiGatewayV2::VpcLink): Internal Failure')
+  })
+
+  test('a retry that cdk ends before CloudFormation deletes anything is not a second failed deletion', async () => {
+    // As when the credentials expire during the first attempt: the stack keeps
+    // the status and the time of the first deletion
+    const run = runs([1, 1])
+    await expect(cli.destroy_until_settled(cloudformation([deleted('DELETE_FAILED', 1)], [failed_event]), { id: STACK_ID }, run, 1, 1)).resolves.toBe(1)
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(printed()).not.toContain('the deletion failed again')
+    expect(printed()).toContain('cdk stopped before CloudFormation deleted anything. The stack is still DELETE_FAILED from an earlier deletion:\n  - GarnetApiVpcLink')
+  })
+
+  test('a stack an earlier destroy left DELETE_FAILED is tried again only once cdk deleted it again', async () => {
+    const earlier = { id: STACK_ID, deleted_at: deleted('DELETE_FAILED', 0).DeletionTime }
+    const stuck = runs([1])
+    await expect(cli.destroy_until_settled(cloudformation([deleted('DELETE_FAILED', 0)], [failed_event]), { ...earlier }, stuck, 1, 1)).resolves.toBe(1)
+    expect(stuck).toHaveBeenCalledTimes(1)
+
+    const retried = runs([1, 0])
+    await expect(cli.destroy_until_settled(cloudformation([deleted('DELETE_FAILED', 1)], [failed_event]), { ...earlier }, retried, 1, 1)).resolves.toBe(0)
+    expect(retried).toHaveBeenCalledTimes(2)
   })
 
   test('cdk failing after CloudFormation finished the deletion is a success', async () => {
@@ -133,7 +166,7 @@ describe('destroy, retried once', () => {
 })
 
 describe('main', () => {
-  const setup = (statuses: (string | null)[], codes: number[]) => {
+  const setup = (statuses: (string | null | ReturnType<typeof deleted>)[], codes: number[]) => {
     const seen: any = {}
     const deps = {
       region: REGION,
@@ -174,10 +207,17 @@ describe('main', () => {
   })
 
   test('a destroy that fails after its retry reports nothing and fails', async () => {
-    const { deps, env } = setup(['CREATE_COMPLETE', 'DELETE_FAILED'], [1, 1])
+    const { deps, env } = setup(['CREATE_COMPLETE', deleted('DELETE_FAILED', 1), deleted('DELETE_FAILED', 2)], [1, 1])
     await expect(cli.main(['destroy'], env, deps)).resolves.toBe(1)
     expect(deps.run).toHaveBeenCalledTimes(2)
     expect(deps.report).not.toHaveBeenCalled()
+  })
+
+  test('destroy of a stack an earlier destroy left DELETE_FAILED starts from that deletion time', async () => {
+    const { deps, env } = setup([deleted('DELETE_FAILED', 0), deleted('DELETE_FAILED', 1), 'DELETE_COMPLETE'], [1, 0])
+    await expect(cli.main(['destroy'], env, deps)).resolves.toBe(0)
+    expect(deps.run.mock.calls[0][5]).toEqual({ id: STACK_ID, deleted_at: deleted('DELETE_FAILED', 1).DeletionTime })
+    expect(deps.run).toHaveBeenCalledTimes(2)
   })
 
   test('destroy without a stack says so and leaves the outcome to cdk', async () => {
@@ -241,6 +281,7 @@ describe('what a destroy left in the account', () => {
     expect(printed()).toContain('the stack is deleted, and no Garnet data is left in the account.')
   })
 
+
   test('a default destroy: snapshot, buckets, workgroup and database, and how to delete them next time', async () => {
     await cli.report_kept(REGION, ACCOUNT, started, clients({ snapshots: [snapshot(20)], buckets: { [LAKE]: 'kept', [ATHENA]: 'kept' }, workgroup: true, database: true }))
     const out = printed()
@@ -290,3 +331,4 @@ describe('what a destroy left in the account', () => {
     await expect(cli.bucket_state(s3, LAKE, ACCOUNT)).rejects.toMatchObject({ name: 'Forbidden' })
   })
 })
+

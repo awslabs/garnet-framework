@@ -160,10 +160,21 @@ describe('deploy and destroy watchdog', () => {
     ['destroy', null, undefined],
     ['destroy', stack('DELETE_COMPLETE'), { ok: true, status: 'DELETE_COMPLETE' }],
     ['destroy', stack('DELETE_IN_PROGRESS'), undefined],
-    ['destroy', stack('DELETE_FAILED'), { ok: false, status: 'DELETE_FAILED' }],
+    ['destroy', { ...stack('DELETE_FAILED'), DeletionTime: '2026-11-16T10:00:03Z' }, { ok: false, status: 'DELETE_FAILED' }],
     ['destroy', stack('UPDATE_COMPLETE'), undefined]
   ])('%s with the stack %p ends as %p', (command, state, expected) => {
     expect(outcome(command, state, started)).toEqual(expected)
+  })
+
+  // DeleteStack sets DeletionTime at every call. Until it moves, a failure is
+  // the one an earlier deletion left, whatever the local clock says
+  test('a failed deletion counts only once its deletion time moved', () => {
+    const earlier = '2026-11-16T09:20:00Z'
+    const failed = (DeletionTime: string) => ({ ...stack('DELETE_FAILED'), DeletionTime })
+    expect(outcome('destroy', failed(earlier), started, new Date(earlier))).toBeUndefined()
+    expect(outcome('destroy', failed('2026-11-16T10:00:03Z'), started, new Date(earlier))).toEqual({ ok: false, status: 'DELETE_FAILED' })
+    // Deleted is deleted, whichever attempt got there
+    expect(outcome('destroy', { ...stack('DELETE_COMPLETE'), DeletionTime: earlier }, started, new Date(earlier))).toEqual({ ok: true, status: 'DELETE_COMPLETE' })
   })
 
   test('explains a failed deletion down to the nested resource that failed', async () => {
@@ -222,6 +233,16 @@ describe('watchdog with a CLI that hangs', () => {
     expect(looks).toBeGreaterThanOrEqual(2)
     // Gone when the wrapper is done, not some time later: the wrapper exits right after
     expect(alive(hung_pid())).toBe(false)
+  }, 30000)
+
+  test('a failure an earlier deletion left does not end the CLI: the failure of this deletion does', async () => {
+    const earlier = new Date('2026-11-17T08:09:09.606Z')
+    const states = [{ StackStatus: 'DELETE_FAILED', DeletionTime: earlier }, { StackStatus: 'DELETE_IN_PROGRESS', DeletionTime: new Date() },
+      { StackStatus: 'DELETE_FAILED', DeletionTime: new Date() }]
+    let looks = 0
+    const cfn = { send: async () => ({ Stacks: [{ StackId: 'arn:stack/Garnet/1', ...states[Math.min(looks++, states.length - 1)] }] }) }
+    await expect(cli.run_cdk(cfn, 'destroy', [], [], Date.now(), { id: 'arn:stack/Garnet/1', deleted_at: earlier }, hung)).resolves.toBe(1)
+    expect(looks).toBe(3)
   }, 30000)
 
   test('a deploy that CloudFormation reports complete ends as a success, not as the killed CLI', async () => {
