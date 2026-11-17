@@ -21,8 +21,11 @@ on:
         type: choice
         options: [concentrated, distributed]
 
-# Never run two deploys at the same environment concurrently. Not cancelling in
-# progress: interrupting cdk deploy can leave a stack in UPDATE_IN_PROGRESS.
+# One run of the pipeline at a time, and one manual run per environment. Not
+# cancelling in progress: interrupting cdk deploy can leave a stack in
+# UPDATE_IN_PROGRESS. The pipeline and a manual run are in different groups
+# here, so each deploy job also takes the group of its environment (cd-env-*,
+# named apart from these: a job waiting on its own run's group never starts).
 concurrency:
   group: cd-${{ github.event.inputs.environment || 'pipeline' }}
   cancel-in-progress: false
@@ -58,6 +61,9 @@ jobs:
     # No approval on dev: it exists to find what unit tests cannot
     environment:
       name: dev
+    concurrency:
+      group: cd-env-dev
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       id-token: write   # required to mint the OIDC token
@@ -78,6 +84,9 @@ jobs:
     # Approval is configured on the GitHub Environment, not here
     environment:
       name: stage
+    concurrency:
+      group: cd-env-stage
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -96,6 +105,9 @@ jobs:
     needs: deploy-stage
     environment:
       name: prod
+    concurrency:
+      group: cd-env-prod
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -117,6 +129,9 @@ jobs:
     needs: verify
     environment:
       name: ${{ github.event.inputs.environment }}
+    concurrency:
+      group: cd-env-${{ github.event.inputs.environment }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       id-token: write
