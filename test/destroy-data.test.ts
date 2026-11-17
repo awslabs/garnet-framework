@@ -11,6 +11,8 @@ let lifecycle: Record<string, any[]>
 let athena_calls: string[]
 let glue_calls: string[]
 let s3_failure: Error | undefined
+// Errors to throw, per S3 operation, one per call
+let s3_failures: Record<string, Error[]>
 
 const command = (op: string) => class { op = op; constructor(public input: any) {} }
 
@@ -26,6 +28,8 @@ jest.mock('@aws-sdk/client-s3', () => ({
   S3Client: class {
     async send({ op, input }: any) {
       if (s3_failure) throw s3_failure
+      const failure = s3_failures[op]?.shift()
+      if (failure) throw failure
       const objects = buckets[input.Bucket]
       if (op === 'HeadBucket') {
         if (!objects) throw Object.assign(new Error('NotFound'), { $metadata: { httpStatusCode: 404 } })
@@ -90,6 +94,7 @@ beforeEach(() => {
   athena_calls = []
   glue_calls = []
   s3_failure = undefined
+  s3_failures = {}
 })
 
 afterEach(() => jest.restoreAllMocks())
@@ -129,10 +134,55 @@ describe('data lake buckets on stack deletion', () => {
     ])
   })
 
-  test('a failing purge never fails the stack deletion', async () => {
+  // The error shapes of the S3 client: $metadata.httpStatusCode carries the HTTP status
+  const s3_error = (name: string, status?: number) => Object.assign(new Error(name), { name, $metadata: status ? { httpStatusCode: status } : {} })
+
+  test('an interrupted purge is tried again on the next check, and finishes', async () => {
+    s3_failures = { DeleteObjects: [s3_error('SlowDown', 503), s3_error('InternalError', 500)], ListObjectVersions: [s3_error('TimeoutError')] }
     const response = await on_event({ RequestType: 'Delete', StackId: 'arn:stack' })
-    s3_failure = new Error('AccessDenied')
+    const results: boolean[] = []
+    for (let i = 0; i < 50 && !results.includes(true); i++) results.push((await is_complete({ RequestType: 'Delete', ...response })).IsComplete)
+    expect(results.slice(0, 3)).toEqual([false, false, false])
+    expect(buckets).toEqual({})
+    expect(lifecycle).toEqual({})
+  })
+
+  test('a refused purge leaves the rest to S3 on both buckets, and the deletion completes', async () => {
+    s3_failures = { DeleteObjects: [s3_error('AccessDenied', 403)] }
+    const response = await on_event({ RequestType: 'Delete', StackId: 'arn:stack' })
     await expect(is_complete({ RequestType: 'Delete', ...response })).resolves.toEqual({ IsComplete: true })
+    expect(Object.keys(lifecycle).sort()).toEqual([ATHENA, LAKE].sort())
+    expect(buckets[LAKE]).toHaveLength(2500)
+  })
+
+  test('a bucket that cannot get the expiry rule is kept, the other still gets it, and the deletion completes', async () => {
+    s3_failures = { DeleteObjects: [s3_error('AccessDenied', 403)], PutBucketLifecycleConfiguration: [s3_error('AccessDenied', 403)] }
+    const response = await on_event({ RequestType: 'Delete', StackId: 'arn:stack' })
+    await expect(is_complete({ RequestType: 'Delete', ...response })).resolves.toEqual({ IsComplete: true })
+    expect(Object.keys(lifecycle)).toEqual([ATHENA])
+  })
+
+  test('nothing S3 allows never fails the stack deletion', async () => {
+    const response = await on_event({ RequestType: 'Delete', StackId: 'arn:stack' })
+    s3_failure = s3_error('AccessDenied', 403)
+    await expect(is_complete({ RequestType: 'Delete', ...response })).resolves.toEqual({ IsComplete: true })
+  })
+
+  test('errors are retried only until the deadline, then S3 gets the rest', async () => {
+    const response = await on_event({ RequestType: 'Delete', StackId: 'arn:stack' })
+    s3_failures = { DeleteObjects: [s3_error('SlowDown', 503), s3_error('SlowDown', 503)] }
+    await expect(is_complete({ RequestType: 'Delete', ...response })).resolves.toEqual({ IsComplete: false })
+    process.env.PURGE_DEADLINE_MS = '0'
+    await new Promise(r => setTimeout(r, 5))
+    await expect(is_complete({ RequestType: 'Delete', ...response })).resolves.toEqual({ IsComplete: true })
+    expect(Object.keys(lifecycle).sort()).toEqual([ATHENA, LAKE].sort())
+  })
+
+  test('without a start time the purge cannot outlive the provider: S3 gets the rest at once', async () => {
+    const { purge_started, ...data } = (await on_event({ RequestType: 'Delete', StackId: 'arn:stack' })).Data
+    expect(purge_started).toBeDefined()
+    await expect(is_complete({ RequestType: 'Delete', Data: data })).resolves.toEqual({ IsComplete: true })
+    expect(Object.keys(lifecycle).sort()).toEqual([ATHENA, LAKE].sort())
   })
 })
 
