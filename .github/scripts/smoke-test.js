@@ -4,16 +4,18 @@
  *
  * A green `cdk deploy` only means CloudFormation converged; it does not mean the
  * broker answers NGSI-LD requests. This exercises the deployed API through its
- * real entry point so a broken release is caught by the pipeline rather than by
- * the first user.
+ * real entry point, API Gateway, so a broken release is caught by the pipeline
+ * rather than by the first user: the version route with the health of each
+ * broker container, an NGSI-LD query down to Aurora, and, when the stack outputs
+ * a token, that the authorizer refuses a forged one.
  *
  * Reads cdk-outputs.json written by `cdk deploy --outputs-file`.
  *
- * Note: the Garnet API is reachable over the internet via API Gateway, but the
- * broker ALB and the blue/green test listener are internal to the VPC. Test
- * listener validation therefore only runs when this executes inside the VPC
- * (a self-hosted runner or a CodeBuild project in private subnets); otherwise it
- * is reported as skipped rather than silently passing.
+ * It checks the release that is live. Under blue/green, ECS moves production
+ * traffic during the stack update: when `cdk deploy` returns, the shift, or the
+ * circuit breaker's rollback, is over, so this checks the result and does not
+ * gate the shift. It never calls the blue/green test listener, which is on the
+ * internal load balancer (DEPLOYMENT.md).
  */
 
 const fs = require('fs')
