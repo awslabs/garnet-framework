@@ -283,20 +283,22 @@ describe('Lambda network interface sweep', () => {
   })
 
   // The defaults: a 40 minute deadline, then 5 minutes more for a check cut off, well
-  // before the provider's 50 minute timeout. A message gives the minutes since the
-  // sweep started, which is past the deadline by up to the grace
-  test('by default, a check cut off is tried again until 45 minutes in, and a failure gives the minutes since the start', async () => {
+  // before the provider's 50 minute timeout: the deadline and the end of the grace are
+  // each pinned to within 24 seconds. A message gives the minutes since the sweep
+  // started, which is past the deadline by up to the grace
+  test('by default, the sweep waits 40 minutes for the interfaces, tries a check cut off again until 45, and a failure gives the minutes since the start', async () => {
     process.env.CUTOFF_MS = '100'
     const { isComplete } = handlers()
     const since = (minutes: number) => ({ RequestType: 'Delete', Data: { sweep: 'true', started: String(Date.now() - minutes * 60000) } })
-    hangs = { Describe: 1 }
-    await expect(isComplete(since(44), lambda_context)).resolves.toEqual({ IsComplete: false })
-    hangs = { Describe: 1 }
-    await expect(isComplete(since(46), lambda_context)).rejects.toThrow(
-      'Could not list the Lambda network interfaces in sg-lambda for 46 minutes (AbortError: Request aborted)')
     interfaces = [eni('eni-held', 'in-use')]
-    await expect(isComplete(since(42), lambda_context)).rejects.toThrow(
-      '1 Lambda network interface is still in sg-lambda after 42 minutes: eni-held (in-use)')
+    await expect(isComplete(since(39.6), lambda_context)).resolves.toEqual({ IsComplete: false })
+    await expect(isComplete(since(40.4), lambda_context)).rejects.toThrow(
+      '1 Lambda network interface is still in sg-lambda after 40 minutes: eni-held (in-use)')
+    hangs = { Describe: 1 }
+    await expect(isComplete(since(44.6), lambda_context)).resolves.toEqual({ IsComplete: false })
+    hangs = { Describe: 1 }
+    await expect(isComplete(since(45.4), lambda_context)).rejects.toThrow(
+      'Could not list the Lambda network interfaces in sg-lambda for 45 minutes (AbortError: Request aborted)')
   })
 
   test('every EC2 call of a check carries the signal of the cut-off, and none without a Lambda context', async () => {
@@ -354,15 +356,18 @@ describe('Lambda network interface sweep in the synthesized template', () => {
 
   // The provider stops after MaxAttempts waits of IntervalSeconds between checks, and
   // fails the deletion with a timeout that says nothing of the interfaces. The sweep
-  // gives up 45 minutes in (the defaults tested above), on the check after the next
-  // wait, and that check runs for up to 1 minute
+  // gives up 45 minutes in (the defaults tested above, which the deployed function
+  // keeps), on the check after the next wait, and that check runs for up to the
+  // function's timeout
   test('waits for the checks longer than the sweep does, so the sweep gives up first, with the reason', () => {
     const machine = Object.entries(resources).find(([id, r]) =>
       id.startsWith('LambdaEniSweepProvider') && r.Type === 'AWS::StepFunctions::StateMachine')![1]
     const definition: string = machine.Properties.DefinitionString['Fn::Join'][1][0]
     const interval = Number(definition.match(/"IntervalSeconds":(\d+)/)![1])
     const attempts = Number(definition.match(/"MaxAttempts":(\d+)/)![1])
-    expect(interval * attempts).toBeGreaterThan(45 * 60 + interval + 60)
+    const check = Object.values(resources).find(r => r.Properties?.FunctionName === 'garnet-utils-eni-sweep-check-lambda')
+    expect(Object.keys(check.Properties.Environment.Variables)).toEqual(['SECURITY_GROUP_ID'])
+    expect(interval * attempts).toBeGreaterThan(45 * 60 + interval + check.Properties.Timeout)
   })
 
   test('can delete interfaces only in the Garnet VPC', () => {

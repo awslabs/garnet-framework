@@ -10,11 +10,38 @@
  */
 import * as ts from 'typescript'
 import { readdirSync, readFileSync } from 'fs'
-import { dirname, join } from 'path'
+import { dirname, join, relative } from 'path'
 
 // The jest functions that declare the mock of a module: the module name, a
 // factory, then options that may say virtual
 const MOCKERS = ['mock', 'doMock', 'unstable_mockModule']
+
+// The members of the jest object that give something other than the jest object
+// (the Jest type of @jest/environment). Every other one returns it, so that a
+// mock can be declared on what it returns, as in jest.mock(a).mock(b)
+const VALUES = ['advanceTimersByTime', 'advanceTimersByTimeAsync', 'advanceTimersToNextFrame',
+  'advanceTimersToNextTimer', 'advanceTimersToNextTimerAsync', 'clearAllTimers', 'createMockFromModule', 'fn',
+  'getRealSystemTime', 'getSeed', 'getTimerCount', 'isEnvironmentTornDown', 'isMockFunction', 'isolateModulesAsync',
+  'mocked', 'now', 'replaceProperty', 'requireActual', 'requireMock', 'runAllImmediates', 'runAllTicks', 'runAllTimers',
+  'runAllTimersAsync', 'runOnlyPendingTimers', 'runOnlyPendingTimersAsync', 'setSystemTime', 'spyOn']
+
+// The hooks a function may give the jest object back to: Jest does nothing with
+// what a hook returns, other than wait for a promise
+const HOOKS = ['beforeAll', 'beforeEach', 'afterAll', 'afterEach']
+
+/** The member an access reads, x.name or x['name'], or undefined when its name is not written out */
+const member = (node: ts.Node) =>
+  ts.isPropertyAccessExpression(node) ? node.name.text
+    : ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression) ? node.argumentExpression.text
+      : undefined
+
+/** Whether an expression is the jest object: jest itself, or a call of one of its members that returns it */
+const is_jest = (e: ts.Expression): boolean => {
+  if (ts.isIdentifier(e)) return e.text === 'jest'
+  if (!ts.isCallExpression(e) || !(ts.isPropertyAccessExpression(e.expression) || ts.isElementAccessExpression(e.expression))) return false
+  const name = member(e.expression)
+  return name !== undefined && !VALUES.includes(name) && is_jest(e.expression.expression)
+}
 
 /** Whether the options of a mock make it virtual, or undefined when they cannot be read */
 const virtual_option = (options: ts.Expression | undefined): boolean | undefined => {
@@ -45,6 +72,19 @@ const read_as_member = (node: ts.Identifier) => {
     (ts.isImportSpecifier(p) && (p.propertyName ?? p.name).getText() === 'jest' && p.name.text === 'jest')
 }
 
+/**
+ * Whether the jest object a call returns goes nowhere a mock could be declared on
+ * it unseen: thrown away, read at once by a member written out (a mock declared
+ * there is read as any other), or given back to a hook
+ */
+const spent = (call: ts.CallExpression) => {
+  const p = call.parent
+  return ts.isExpressionStatement(p) ||
+    ((ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.expression === call && member(p) !== undefined) ||
+    (ts.isArrowFunction(p) && p.body === call && ts.isCallExpression(p.parent) && p.parent.arguments.some(a => a === p) &&
+      ts.isIdentifier(p.parent.expression) && HOOKS.includes(p.parent.expression.text))
+}
+
 /** Whether a node loads @jest/globals other than as import { jest } from '@jest/globals' */
 const loads_jest_globals = (node: ts.Node) => {
   const globals = (e: ts.Node | undefined) => e !== undefined && ts.isStringLiteralLike(e) && e.text === '@jest/globals'
@@ -58,11 +98,11 @@ const loads_jest_globals = (node: ts.Node) => {
 }
 
 /**
- * The modules a test file mocks as virtual, and each mock this cannot read: a
+ * The modules a source mocks as virtual, and each mock this cannot read: a
  * module name or options not written out in the call, a mock function of jest
- * not called where it is named, or jest itself handed on. Each of those is a
- * finding of its own, so a virtual mock cannot go unseen for being written
- * another way.
+ * not called where it is named, or the jest object kept or handed on. Each of
+ * those is a finding of its own, so a virtual mock cannot go unseen for being
+ * written another way.
  */
 const mocks_in = (text: string, file = 'source.ts') => {
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true)
@@ -70,13 +110,10 @@ const mocks_in = (text: string, file = 'source.ts') => {
   const unreadable: string[] = []
   const at = (node: ts.Node) => `line ${source.getLineAndCharacterOfPosition(node.getStart()).line + 1}`
   const visit = (node: ts.Node) => {
-    // jest.mock(...), and jest['mock'](...)
+    // jest.mock(...), jest['mock'](...), and on what a jest function returns: jest.mock(a).mock(...)
     const access = ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) ? node : undefined
-    const name = access === undefined ? undefined
-      : ts.isPropertyAccessExpression(access) ? access.name.text
-        : ts.isStringLiteralLike(access.argumentExpression) ? access.argumentExpression.text : undefined
-    if (access !== undefined && name !== undefined && MOCKERS.includes(name) &&
-      ts.isIdentifier(access.expression) && access.expression.text === 'jest') {
+    const name = access === undefined ? undefined : member(access)
+    if (access !== undefined && name !== undefined && MOCKERS.includes(name) && is_jest(access.expression)) {
       const call = node.parent
       if (!ts.isCallExpression(call) || call.expression !== node) {
         unreadable.push(`${at(node)}: jest.${name} is not called where it is named`)
@@ -91,6 +128,9 @@ const mocks_in = (text: string, file = 'source.ts') => {
         } else if (virtual_flag) virtual.push((module as ts.StringLiteralLike).text)
       }
     }
+    if (ts.isCallExpression(node) && is_jest(node) && !spent(node)) {
+      unreadable.push(`${at(node)}: the jest object jest.${member(node.expression)} returns is kept or handed on`)
+    }
     if (ts.isIdentifier(node) && node.text === 'jest' && !read_as_member(node)) {
       unreadable.push(`${at(node)}: jest is used other than as jest.<name>`)
     }
@@ -101,7 +141,7 @@ const mocks_in = (text: string, file = 'source.ts') => {
   return { virtual, unreadable }
 }
 
-/** Whether a module resolves from the folder of the test file that mocks it */
+/** Whether a module resolves from the folder of the source that mocks it */
 const installed = (name: string, file: string) => {
   try {
     require.resolve(name, { paths: [dirname(file)] })
@@ -111,14 +151,30 @@ const installed = (name: string, file: string) => {
   }
 }
 
-// Every source under test/, in subfolders too: the test files and their helpers
-const files = (readdirSync(__dirname, { recursive: true }) as string[])
-  .filter(f => /\.[cm]?[jt]sx?$/.test(f) && !f.split(/[\\/]/).includes('node_modules')).sort()
+/** The problems of a source: each mock this cannot read, and each installed package it mocks as virtual */
+const problems = (path: string) => {
+  const { virtual, unreadable } = mocks_in(readFileSync(path, 'utf8'), path)
+  return [...unreadable, ...virtual.filter(name => installed(name, path)).map(name => `mocks the installed ${name} as virtual`)]
+}
+
+// Every source of the repository, as a path from its root: a test can load a
+// source from anywhere, and a mock declared there applies to that test. Only what
+// npm installs, git keeps and cdk or Jest write is left out
+const ROOT = join(__dirname, '..')
+const LEFT_OUT = ['node_modules', '.git', 'cdk.out', 'coverage']
+const sources = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap(entry =>
+  entry.isDirectory() ? (LEFT_OUT.includes(entry.name) ? [] : sources(join(dir, entry.name)))
+    : /\.[cm]?[jt]sx?$/.test(entry.name) ? [relative(ROOT, join(dir, entry.name))] : [])
+const all = sources(ROOT).sort()
+// The test files and their helpers, named one by one below
+const files = all.filter(f => f.split(/[\\/]/)[0] === 'test')
 
 test('some test files mock, as virtual, packages the project does not install', () => {
   // So the check below is not passing for finding nothing
-  expect(files.flatMap(f => mocks_in(readFileSync(join(__dirname, f), 'utf8'), f).virtual)).toEqual(
+  expect(files.flatMap(f => mocks_in(readFileSync(join(ROOT, f), 'utf8'), f).virtual)).toEqual(
     expect.arrayContaining(['@aws-sdk/client-ec2', '@aws-sdk/client-sqs', 'axios']))
+  // And the sources outside test/ are read too
+  expect(all).toEqual(expect.arrayContaining(['bin/garnet.ts', 'scripts/garnet-cdk.js', join('.github', 'scripts', 'smoke-test.js')]))
 })
 
 test('a mock it cannot read is a finding, however it is written', () => {
@@ -141,12 +197,23 @@ test('a mock it cannot read is a finding, however it is written', () => {
     "import * as g from '@jest/globals'; g.jest.mock('@aws-sdk/client-s3', () => ({}), { virtual: true })",
     "import g from '@jest/globals'",
     "const { jest: j } = require('@jest/globals'); j.mock('@aws-sdk/client-s3', () => ({}), { virtual: true })",
-    "import('@jest/globals').then(g => g.jest.mock('@aws-sdk/client-s3', () => ({}), { virtual: true }))"
+    "import('@jest/globals').then(g => g.jest.mock('@aws-sdk/client-s3', () => ({}), { virtual: true }))",
+    // the jest object a jest function returns, kept, handed on or read by a name not written out
+    "const j = jest.mock('../configuration'); j.mock('@aws-sdk/client-s3', () => ({}), { virtual: true })",
+    "const get = () => jest.resetModules(); get().mock('@aws-sdk/client-s3', () => ({}), { virtual: true })",
+    "function get() { return jest.useFakeTimers() }",
+    "helper(jest.resetModules())",
+    "test('resets', () => jest.resetModules())",
+    "(jest.mock('../configuration')).mock('@aws-sdk/client-s3', () => ({}), { virtual: true })",
+    "jest.mock('../configuration')['mo' + 'ck']('@aws-sdk/client-s3', () => ({}), { virtual: true })",
+    "const m = jest.resetModules().mock"
   ]) expect([text, mocks_in(text).unreadable.length]).not.toEqual([text, 0])
 })
 
 test('it reads each way a mock is written out', () => {
-  for (const mocker of ["jest.mock", "jest.doMock", "jest.unstable_mockModule", "jest['doMock']"]) {
+  for (const mocker of ["jest.mock", "jest.doMock", "jest.unstable_mockModule", "jest['doMock']",
+    // on what a jest function returns
+    "jest.mock('../configuration').mock", "jest.resetModules().doMock", "jest.useFakeTimers().resetModules()['mock']"]) {
     expect(mocks_in(`${mocker}('@aws-sdk/client-s3', () => ({}), { virtual: true })`))
       .toEqual({ virtual: ['@aws-sdk/client-s3'], unreadable: [] })
   }
@@ -158,11 +225,16 @@ test('it reads each way a mock is written out', () => {
     .toEqual({ virtual: [], unreadable: [] })
   expect(mocks_in("import { jest } from '@jest/globals'; jest.mock('@aws-sdk/client-s3', () => ({}), { virtual: true })"))
     .toEqual({ virtual: ['@aws-sdk/client-s3'], unreadable: [] })
+  // What a jest function returns when it is not the jest object, and the jest object given back to a hook
+  expect(mocks_in("const calls = jest.fn().mock.calls; (console.error as jest.Mock).mock.calls; jest.requireActual('x').mock()"))
+    .toEqual({ virtual: [], unreadable: [] })
+  expect(mocks_in("beforeEach(() => jest.resetModules()); afterEach(() => jest.restoreAllMocks())")).toEqual({ virtual: [], unreadable: [] })
 })
 
 test.each(files)('%s writes out each mock, and mocks no installed package as virtual', (file) => {
-  const path = join(__dirname, file)
-  const { virtual, unreadable } = mocks_in(readFileSync(path, 'utf8'), file)
-  expect(unreadable).toEqual([])
-  expect(virtual.filter(name => installed(name, path))).toEqual([])
+  expect(problems(join(ROOT, file))).toEqual([])
+})
+
+test('no other source of the repository declares a mock it cannot read, or a virtual mock of an installed package', () => {
+  expect(all.filter(f => !files.includes(f)).flatMap(f => problems(join(ROOT, f)).map(p => `${f}: ${p}`))).toEqual([])
 })
