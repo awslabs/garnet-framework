@@ -2,6 +2,9 @@
  * The custom resource that detaches Garnet's functions from the VPC when the
  * stack is deleted, and the deploy/destroy watchdog.
  */
+import * as fs from 'fs'
+import * as os from 'os'
+import * as path from 'path'
 
 let stack_status: string
 let functions: { FunctionName: string, FunctionArn: string, VpcConfig?: any, tag?: string }[]
@@ -248,6 +251,31 @@ describe('watchdog with a CLI that hangs', () => {
   test('a deploy that CloudFormation reports complete ends as a success, not as the killed CLI', async () => {
     const cfn = { send: async () => ({ Stacks: [{ StackStatus: 'UPDATE_COMPLETE', LastUpdatedTime: new Date().toISOString(), Outputs: [] }] }) }
     await expect(cli.run_cdk(cfn, 'deploy', [], [], Date.now() - 1000, { id: 'Garnet' }, hung)).resolves.toBe(0)
+  }, 30000)
+
+  // cdk makes the folders of --outputs-file (fs.ensureFileSync in cdk-toolkit.js), so a
+  // path that works with a CLI that exits on its own works with a stopped one too
+  test('a deploy ended for the CLI writes its outputs file, folders included, and stops the CLI', async () => {
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'garnet-cdk-')), 'not', 'made', 'cdk-outputs.json')
+    const cfn = { send: async () => ({ Stacks: [{ StackStatus: 'UPDATE_COMPLETE', LastUpdatedTime: new Date().toISOString(),
+      Outputs: [{ OutputKey: 'GarnetEndpoint', OutputValue: 'https://api.example/' }] }] }) }
+    await expect(cli.run_cdk(cfn, 'deploy', [], [`--outputs-file=${file}`], Date.now() - 1000, { id: 'Garnet' }, hung)).resolves.toBe(0)
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ Garnet: { GarnetEndpoint: 'https://api.example/' } })
+    expect(alive(hung_pid())).toBe(false)
+  }, 30000)
+
+  // The stack is deployed whatever happens to the file: the hung CLI must still be
+  // stopped, and the failure say that only the file is missing
+  test('an outputs file it cannot write fails the run without leaving the CLI running', async () => {
+    const blocker = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'garnet-cdk-')), 'a-file')
+    fs.writeFileSync(blocker, '')
+    const file = path.join(blocker, 'cdk-outputs.json')
+    const cfn = { send: async () => ({ Stacks: [{ StackStatus: 'UPDATE_COMPLETE', LastUpdatedTime: new Date().toISOString(), Outputs: [] }] }) }
+    await expect(cli.run_cdk(cfn, 'deploy', [], ['--outputs-file', file], Date.now() - 1000, { id: 'Garnet' }, hung)).resolves.toBe(1)
+    expect(alive(hung_pid())).toBe(false)
+    const said = (console.error as jest.Mock).mock.calls.map(c => String(c[0])).join('\n')
+    expect(said).toContain('the stack is deployed (UPDATE_COMPLETE)')
+    expect(said).toContain(file)
   }, 30000)
 
   test('a stack it cannot find never ends the CLI: cdk decides', async () => {

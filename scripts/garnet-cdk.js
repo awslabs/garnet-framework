@@ -18,6 +18,7 @@
 
 const { spawn } = require('child_process')
 const fs = require('fs')
+const path = require('path')
 const { CloudFormationClient, DescribeStacksCommand, DescribeStackEventsCommand, ListStackResourcesCommand } = require('@aws-sdk/client-cloudformation')
 const { CloudWatchLogsClient, DeleteLogGroupCommand } = require('@aws-sdk/client-cloudwatch-logs')
 const { RDSClient, DescribeDBClusterSnapshotsCommand } = require('@aws-sdk/client-rds')
@@ -115,10 +116,14 @@ const outcome = (command, stack, started, deleted_at) => {
   return undefined
 }
 
-/** cdk writes the outputs file only when it exits on its own, so write it from the stack. */
-const write_outputs = (path, stack) => {
+/**
+ * cdk writes the outputs file only when it exits on its own, so write it from the stack.
+ * Its folders are made as cdk makes them (fs.ensureFileSync in its toolkit).
+ */
+const write_outputs = (file, stack) => {
   const outputs = Object.fromEntries((stack.Outputs || []).map(o => [o.OutputKey, o.OutputValue]))
-  fs.writeFileSync(path, JSON.stringify({ [STACK_NAME]: outputs }, null, 2))
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, JSON.stringify({ [STACK_NAME]: outputs }, null, 2))
 }
 
 /**
@@ -354,11 +359,19 @@ const run_cdk = async (cfn, command, args, rest, started, ref = { id: STACK_NAME
       settled = true
       console.error(`\ngarnet-cdk: CloudFormation reports ${result.status}, but cdk stopped responding ` +
         `(a known CDK CLI issue, aws/aws-cdk-cli#2097). Stopping cdk and using the CloudFormation result.`)
-      if (result.ok && command === 'deploy') {
-        const outputs_file = option(rest, '--outputs-file')
-        if (outputs_file) write_outputs(outputs_file, stack)
-      }
       verdict = result.ok ? 0 : 1
+      const outputs_file = result.ok && command === 'deploy' && option(rest, '--outputs-file')
+      if (outputs_file) {
+        try {
+          write_outputs(outputs_file, stack)
+        } catch (e) {
+          // cdk fails a deploy whose outputs file it cannot write in the same way. The CLI
+          // is stopped all the same: left running, it outlives the wrapper
+          console.error(`garnet-cdk: the stack is deployed (${result.status}), but the outputs file ` +
+            `${outputs_file} could not be written (${e.code || e.name}: ${e.message})`)
+          verdict = 1
+        }
+      }
       await stop(cdk, exited)
       return verdict
     }
