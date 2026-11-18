@@ -60,6 +60,8 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
       - run: npm ci --ignore-scripts
+      # The API token tests run the authorizer with the layer's jsonwebtoken
+      - run: npm ci --prefix lib/layers/nodejs
       - run: npm test -- --ci
 
   # Stage 3: security. Split from the build so a new advisory is attributable.
