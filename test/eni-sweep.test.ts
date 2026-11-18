@@ -9,6 +9,8 @@ let interfaces: { NetworkInterfaceId: string, Status: string, Description: strin
 let deleted: string[]
 let ec2_failure: Error | undefined
 let delete_failure: Error | undefined
+// Called on each deletion, to make it take time on a test clock
+let on_delete: () => void
 
 const command = (op: string) => class { op = op; constructor(public input: any) {} }
 
@@ -28,6 +30,7 @@ jest.mock('@aws-sdk/client-ec2', () => ({
         return { NetworkInterfaces: interfaces.filter(n => n.groups.includes(group)) }
       }
       if (delete_failure) throw delete_failure
+      on_delete()
       deleted.push(input.NetworkInterfaceId)
       interfaces = interfaces.filter(n => n.NetworkInterfaceId !== input.NetworkInterfaceId)
       return {}
@@ -61,6 +64,7 @@ beforeEach(() => {
   deleted = []
   ec2_failure = undefined
   delete_failure = undefined
+  on_delete = () => undefined
   interfaces = [
     eni('eni-orphan-1', 'available'),
     eni('eni-orphan-2', 'available'),
@@ -156,6 +160,30 @@ describe('Lambda network interface sweep', () => {
     await expect(isComplete({ RequestType: 'Delete', ...response })).rejects.toThrow(
       'Could not list the Lambda network interfaces in sg-lambda for 0 minutes (RequestLimitExceeded: Request limit exceeded.). ' +
       'Delete the stack again to sweep again')
+  })
+
+  // Each check runs in a function with a 1 minute timeout, and the provider reports a
+  // timeout as a failure at once (DELETE_FAILED), not as a check to try again. So a check
+  // stops deleting in time and leaves the rest to the next one, deadline or not
+  test.each([[undefined], ['0']])('a check stops deleting before its function times out, and the next carries on (DEADLINE_MS %s)', async (deadline) => {
+    if (deadline !== undefined) process.env.DEADLINE_MS = deadline
+    interfaces = Array.from({ length: 8 }, (_, i) => eni(`eni-orphan-${i}`, 'available'))
+    let clock = Date.now()
+    jest.spyOn(Date, 'now').mockImplementation(() => clock)
+    // A slow EC2: 15 s per deletion, retries included
+    on_delete = () => { clock += 15000 }
+    const { onEvent, isComplete } = handlers()
+    const response = await onEvent({ RequestType: 'Delete', StackId: 'arn:stack/Garnet-CommonContructs' })
+    const spent: number[] = []
+    let done = false
+    for (let i = 0; i < 10 && !done; i++) {
+      const start = clock
+      done = (await isComplete({ RequestType: 'Delete', ...response })).IsComplete
+      spent.push(clock - start)
+    }
+    expect(done).toBe(true)
+    expect(deleted).toHaveLength(8)
+    expect(Math.max(...spent)).toBeLessThan(60000)
   })
 
   test('an interface Lambda deletes first counts as deleted', async () => {
