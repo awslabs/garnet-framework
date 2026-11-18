@@ -19,8 +19,13 @@ let s3_failure: Error | undefined
 let s3_failures: Record<string, Error[]>
 // An object written to a bucket after it was listed empty, just before DeleteBucket
 let late_writes: Record<string, string>
+// Calls that never get an answer, per S3 operation: they end only when the
+// signal of the cut-off fires, with the error the S3 client throws then
+let hangs: Record<string, number>
 
 const command = (op: string) => class { op = op; constructor(public input: any) {} }
+// What the AWS SDK throws for a call whose signal fires (measured)
+const aborted = () => Object.assign(new Error('Request aborted'), { name: 'AbortError' })
 
 jest.mock('@aws-sdk/client-cloudformation', () => ({
   DescribeStacksCommand: command('DescribeStacks'),
@@ -32,7 +37,15 @@ jest.mock('@aws-sdk/client-s3', () => ({
     'CreateBucket', 'PutBucketMetricsConfiguration', 'PutBucketEncryption', 'PutPublicAccessBlock']
     .map(op => [`${op}Command`, command(op)])),
   S3Client: class {
-    async send({ op, input }: any) {
+    async send({ op, input }: any, options: any) {
+      // A signal that has fired ends the call at once, as it does in the AWS SDK (measured)
+      if (options?.abortSignal?.aborted) throw aborted()
+      if (hangs[op] > 0) {
+        hangs[op]--
+        // Never answers: only a signal ends it, as the client ends a call when its signal
+        // fires. Without one it waits as long as the test lets it
+        return new Promise((_resolve, reject) => options?.abortSignal?.addEventListener('abort', () => reject(aborted())))
+      }
       if (s3_failure) throw s3_failure
       const failure = s3_failures[op]?.shift()
       if (failure) throw failure
@@ -84,7 +97,7 @@ const lambda = (dir: string) => {
   return require(`../lib/stacks/garnet-lake/${dir}/index`).handler
 }
 const on_event = (event: any) => lambda('bucket/lambda/bucketCreate')(event)
-const is_complete = (event: any) => lambda('bucket/lambda/bucketCheck')(event)
+const is_complete = (event: any, context?: any) => lambda('bucket/lambda/bucketCheck')(event, context)
 const athena = (event: any) => lambda('athena/lambda/athena')(event)
 
 /** What the custom resource provider does on Delete: onEvent, then isComplete until done. */
@@ -113,6 +126,8 @@ beforeEach(() => {
   s3_failure = undefined
   s3_failures = {}
   late_writes = {}
+  hangs = {}
+  delete process.env.CUTOFF_MS
 })
 
 afterEach(() => jest.restoreAllMocks())
@@ -224,6 +239,37 @@ describe('data lake buckets on stack deletion', () => {
     process.env.PURGE_DEADLINE_MS = '0'
     await new Promise(r => setTimeout(r, 5))
     await expect(is_complete({ RequestType: 'Delete', ...response })).resolves.toEqual({ IsComplete: true })
+    expect(Object.keys(lifecycle).sort()).toEqual([ATHENA, LAKE].sort())
+  })
+
+  // The function times out after 50 seconds (bucket-construct.ts), the Provider
+  // reports a timeout as a failure at once, and the AWS SDK sets no time limit of
+  // its own. Here the cut-off is 100 ms before the end, and each check starts
+  // with 400 ms left
+  const lambda_context = { getRemainingTimeInMillis: () => 400 }
+
+  test.each(['HeadBucket', 'ListObjectVersions', 'DeleteObjects', 'DeleteBucket'])(
+    'a %s that never answers is cut off before the function times out, and the next check carries on', async (op) => {
+      process.env.CUTOFF_MS = '100'
+      hangs = { [op]: 1 }
+      const response = await on_event({ RequestType: 'Delete', StackId: 'arn:stack' })
+      const started = Date.now()
+      await expect(is_complete({ RequestType: 'Delete', ...response }, lambda_context)).resolves.toEqual({ IsComplete: false })
+      expect(Date.now() - started).toBeLessThan(3000)
+      let done = false
+      for (let i = 0; i < 50 && !done; i++) done = (await is_complete({ RequestType: 'Delete', ...response }, lambda_context)).IsComplete
+      expect(buckets).toEqual({})
+      expect(lifecycle).toEqual({})
+    })
+
+  test('past the deadline, an expiry rule cut off is given again on the next check', async () => {
+    process.env.CUTOFF_MS = '100'
+    process.env.PURGE_DEADLINE_MS = '0'
+    const response = await on_event({ RequestType: 'Delete', StackId: 'arn:stack' })
+    await new Promise(r => setTimeout(r, 5))
+    hangs = { PutBucketLifecycleConfiguration: 1 }
+    await expect(is_complete({ RequestType: 'Delete', ...response }, lambda_context)).resolves.toEqual({ IsComplete: false })
+    await expect(is_complete({ RequestType: 'Delete', ...response }, lambda_context)).resolves.toEqual({ IsComplete: true })
     expect(Object.keys(lifecycle).sort()).toEqual([ATHENA, LAKE].sort())
   })
 

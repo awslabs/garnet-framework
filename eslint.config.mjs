@@ -68,7 +68,9 @@ export default tseslint.config(
         console: 'readonly',
         Buffer: 'readonly',
         __dirname: 'readonly',
-        setTimeout: 'readonly'
+        setTimeout: 'readonly',
+        // Node global: the cut-off of the AWS SDK calls in the destroy handlers
+        AbortSignal: 'readonly'
       }
     },
     rules: {
