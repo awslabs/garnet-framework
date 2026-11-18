@@ -85,6 +85,19 @@ const spent = (call: ts.CallExpression) => {
       ts.isIdentifier(p.parent.expression) && HOOKS.includes(p.parent.expression.text))
 }
 
+/** Whether an identifier names a member or a property (x.eval, { eval: 1 }, const { arguments: a } = x) rather than reads a variable */
+const names_member = (node: ts.Identifier) => {
+  const p = node.parent
+  return (ts.isPropertyAccessExpression(p) && p.name === node) || (ts.isQualifiedName(p) && p.right === node) ||
+    (ts.isBindingElement(p) && p.propertyName === node) ||
+    ((ts.isPropertyAssignment(p) || ts.isPropertyDeclaration(p) || ts.isPropertySignature(p) || ts.isMethodDeclaration(p) ||
+      ts.isMethodSignature(p) || ts.isGetAccessorDeclaration(p) || ts.isSetAccessorDeclaration(p)) && p.name === node)
+}
+
+/** Whether a node is inside a function that has arguments of its own: any but an arrow function */
+const in_function = (node: ts.Node): boolean =>
+  node.parent !== undefined && ((ts.isFunctionLike(node.parent) && !ts.isArrowFunction(node.parent)) || in_function(node.parent))
+
 /** Whether a node loads @jest/globals other than as import { jest } from '@jest/globals' */
 const loads_jest_globals = (node: ts.Node) => {
   const globals = (e: ts.Node | undefined) => e !== undefined && ts.isStringLiteralLike(e) && e.text === '@jest/globals'
@@ -100,9 +113,9 @@ const loads_jest_globals = (node: ts.Node) => {
 /**
  * The modules a source mocks as virtual, and each mock this cannot read: a
  * module name or options not written out in the call, a mock function of jest
- * not called where it is named, or the jest object kept or handed on. Each of
- * those is a finding of its own, so a virtual mock cannot go unseen for being
- * written another way.
+ * not called where it is named, the jest object kept or handed on, or reached
+ * without its name, and code run from a string. Each of those is a finding of
+ * its own, so a virtual mock cannot go unseen for being written another way.
  */
 const mocks_in = (text: string, file = 'source.ts') => {
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true)
@@ -135,6 +148,13 @@ const mocks_in = (text: string, file = 'source.ts') => {
       unreadable.push(`${at(node)}: jest is used other than as jest.<name>`)
     }
     if (loads_jest_globals(node)) unreadable.push(`${at(node)}: @jest/globals is loaded other than as import { jest }`)
+    // Jest runs each module as a function of module, exports, require, __dirname,
+    // __filename and jest. So eval runs a string, which this does not read, with
+    // jest in reach, and arguments outside a function holds the jest object
+    if (ts.isIdentifier(node) && !names_member(node)) {
+      if (node.text === 'eval') unreadable.push(`${at(node)}: eval runs code this does not read`)
+      if (node.text === 'arguments' && !in_function(node)) unreadable.push(`${at(node)}: arguments outside a function holds the jest object`)
+    }
     ts.forEachChild(node, visit)
   }
   visit(source)
@@ -206,7 +226,12 @@ test('a mock it cannot read is a finding, however it is written', () => {
     "test('resets', () => jest.resetModules())",
     "(jest.mock('../configuration')).mock('@aws-sdk/client-s3', () => ({}), { virtual: true })",
     "jest.mock('../configuration')['mo' + 'ck']('@aws-sdk/client-s3', () => ({}), { virtual: true })",
-    "const m = jest.resetModules().mock"
+    "const m = jest.resetModules().mock",
+    // code run from a string, and the jest object Jest hands each module reached without its name
+    "eval(\"jest.mock('@aws-sdk/client-s3', () => ({}), { virtual: true })\")",
+    "const run = eval",
+    "arguments[5].mock('@aws-sdk/client-s3', () => ({}), { virtual: true })",
+    "const given = () => arguments"
   ]) expect([text, mocks_in(text).unreadable.length]).not.toEqual([text, 0])
 })
 
@@ -229,6 +254,9 @@ test('it reads each way a mock is written out', () => {
   expect(mocks_in("const calls = jest.fn().mock.calls; (console.error as jest.Mock).mock.calls; jest.requireActual('x').mock()"))
     .toEqual({ virtual: [], unreadable: [] })
   expect(mocks_in("beforeEach(() => jest.resetModules()); afterEach(() => jest.restoreAllMocks())")).toEqual({ virtual: [], unreadable: [] })
+  // A member or a property of those names, and the arguments of a function
+  expect(mocks_in("call.arguments; x.eval; const { arguments: a } = call; const o = { eval: 1 }; function f() { return arguments[0] }"))
+    .toEqual({ virtual: [], unreadable: [] })
 })
 
 test.each(files)('%s writes out each mock, and mocks no installed package as virtual', (file) => {
