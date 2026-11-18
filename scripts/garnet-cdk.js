@@ -18,6 +18,7 @@
 
 const { spawn } = require('child_process')
 const fs = require('fs')
+const os = require('os')
 const path = require('path')
 const { CloudFormationClient, DescribeStacksCommand, DescribeStackEventsCommand, ListStackResourcesCommand } = require('@aws-sdk/client-cloudformation')
 const { CloudWatchLogsClient, DeleteLogGroupCommand } = require('@aws-sdk/client-cloudwatch-logs')
@@ -46,6 +47,31 @@ const option = (args, name) => {
   const i = args.findIndex(a => a === name || a.startsWith(`${name}=`))
   if (i < 0) return undefined
   return args[i].includes('=') ? args[i].split('=').slice(1).join('=') : args[i + 1]
+}
+
+/** The ways cdk takes its outputs file on the command line */
+const OUTPUTS_FILE_FLAGS = ['--outputs-file', '--outputsFile', '-O']
+
+/**
+ * A cdk setting where cdk finds it: on the command line (any of `flags`), else
+ * under `key` in the project's cdk.json, else in ~/.cdk.json. cdk gives them
+ * precedence in that order. A file that cannot be read or parsed is skipped.
+ */
+const setting = (args, flags, key, files = [path.join(process.cwd(), 'cdk.json'), path.join(os.homedir(), '.cdk.json')]) => {
+  for (const flag of flags) {
+    const value = option(args, flag)
+    if (value !== undefined) return value
+  }
+  for (const file of files) {
+    let config
+    try {
+      config = JSON.parse(fs.readFileSync(file, 'utf8'))
+    } catch {
+      continue
+    }
+    if (config && typeof config[key] === 'string') return config[key]
+  }
+  return undefined
 }
 
 /**
@@ -363,7 +389,7 @@ const run_cdk = async (cfn, command, args, rest, started, ref = { id: STACK_NAME
       console.error(`\ngarnet-cdk: CloudFormation reports ${result.status}, but cdk stopped responding ` +
         `(a known CDK CLI issue, aws/aws-cdk-cli#2097). Stopping cdk and using the CloudFormation result.`)
       verdict = result.ok ? 0 : 1
-      const outputs_file = result.ok && command === 'deploy' && option(rest, '--outputs-file')
+      const outputs_file = result.ok && command === 'deploy' && setting(rest, OUTPUTS_FILE_FLAGS, 'outputsFile')
       if (outputs_file) {
         try {
           write_outputs(outputs_file, stack)
@@ -468,7 +494,7 @@ const destroy_until_settled = async (cfn, ref, run, retries = DESTROY_RETRIES, w
 
 /**
  * Returns the exit code. `deps` replaces the configured region, the
- * CloudFormation client, cdk and the report in tests.
+ * CloudFormation client, cdk, the report and the cdk.json files read in tests.
  */
 const main = async (argv = process.argv.slice(2), env = process.env, deps = {}) => {
   const [command, ...rest] = argv
@@ -476,9 +502,10 @@ const main = async (argv = process.argv.slice(2), env = process.env, deps = {}) 
     console.error('usage: node scripts/garnet-cdk.js deploy|destroy [cdk options]')
     return 2
   }
-  // cdk reads --profile itself. The AWS calls made here take it from
-  // AWS_PROFILE, which the SDK uses even when access keys are also set
-  const profile = option(rest, '--profile')
+  // cdk reads its profile itself, from --profile or a cdk.json. The AWS calls
+  // made here take it from AWS_PROFILE, which the SDK uses even when access keys
+  // are also set
+  const profile = setting(rest, ['--profile'], 'profile', deps.settings_files)
   if (profile) env.AWS_PROFILE = profile
   const configured = 'region' in deps ? deps.region : loadParameters().Parameters.aws_region
   const watched = watch_region(configured, env)
@@ -505,7 +532,24 @@ const main = async (argv = process.argv.slice(2), env = process.env, deps = {}) 
 
   if (command === 'deploy') return run(cfn, command, args, rest, started, ref)
   const code = await destroy_until_settled(cfn, ref, () => run(cfn, command, args, rest, Date.now(), ref))
-  if (code === 0 && account) await report(region, account, started, await clean_logs(region, ref.id))
+  if (code !== 0 || !account) return code
+  // What is left is read from this account. A stack still there, after cdk said
+  // it deleted one, means cdk used other credentials: the buckets found here
+  // would be another deployment's, in use, so neither they nor the log groups
+  // are touched or listed. Nor are they while the stack cannot be read
+  const after = await settle(cfn, ref, deps.wait_ms)
+  if (after === undefined) {
+    console.error(`\ngarnet-cdk: cdk reports the stack deleted, but ${STACK_NAME} could not be read again in account ` +
+      `${account} (${region}) to confirm it. Nothing is cleaned up or reported`)
+    return code
+  }
+  if (after && after.StackStatus !== 'DELETE_COMPLETE') {
+    console.error(`\ngarnet-cdk: cdk reports the stack deleted, but ${STACK_NAME} in account ${account} (${region}) ` +
+      `is ${after.StackStatus}: cdk deleted a stack with other credentials than the ones used here. ` +
+      'Nothing is cleaned up or reported')
+    return code
+  }
+  await report(region, account, started, await clean_logs(region, ref.id))
   return code
 }
 
@@ -532,4 +576,4 @@ if (require.main === module) {
   main().then(code => process.exit(code), e => { console.error(e); process.exit(1) })
 }
 
-module.exports = { outcome, report_kept, delete_log_groups, bucket_state, failures, run_cdk, stop, watch_region, option, write_outputs, settle, destroy_until_settled, main }
+module.exports = { outcome, report_kept, delete_log_groups, bucket_state, failures, run_cdk, stop, watch_region, option, setting, OUTPUTS_FILE_FLAGS, write_outputs, settle, destroy_until_settled, main }

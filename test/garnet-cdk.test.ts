@@ -75,6 +75,39 @@ describe('command line', () => {
   })
 })
 
+// cdk reads its settings from the command line, then the project's cdk.json,
+// then ~/.cdk.json (settings.js in the CLI: the command line merged last wins)
+describe('cdk settings', () => {
+  const dir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'garnet-cdk-settings-'))
+  const json = (content: any) => {
+    const file = path.join(dir(), 'cdk.json')
+    fs.writeFileSync(file, typeof content === 'string' ? content : JSON.stringify(content))
+    return file
+  }
+
+  // cdk takes --outputs-file as -O too, and as --outputsFile
+  test.each([
+    [['--outputs-file', 'a.json']], [['--outputs-file=a.json']], [['--outputsFile', 'a.json']], [['--outputsFile=a.json']],
+    [['-O', 'a.json']], [['-O=a.json']], [['--all', '-O', 'a.json', '--require-approval', 'never']]
+  ])('the outputs file in %j is a.json', (args) => {
+    expect(cli.setting(args, cli.OUTPUTS_FILE_FLAGS, 'outputsFile', [])).toBe('a.json')
+  })
+
+  test('the command line wins over the project cdk.json, which wins over ~/.cdk.json', () => {
+    const project = json({ app: 'npx ts-node bin/garnet.ts', outputsFile: 'project.json' })
+    const user = json({ outputsFile: 'user.json' })
+    expect(cli.setting(['-O', 'cli.json'], cli.OUTPUTS_FILE_FLAGS, 'outputsFile', [project, user])).toBe('cli.json')
+    expect(cli.setting([], cli.OUTPUTS_FILE_FLAGS, 'outputsFile', [project, user])).toBe('project.json')
+    expect(cli.setting([], cli.OUTPUTS_FILE_FLAGS, 'outputsFile', [json({ app: 'x' }), user])).toBe('user.json')
+  })
+
+  test('a file missing, unreadable or not JSON, and a value not a string, are skipped', () => {
+    const skipped = [path.join(dir(), 'cdk.json'), dir(), json('{ "profile": '), json('null'), json({ profile: { name: 'x' } })]
+    expect(cli.setting([], ['--profile'], 'profile', [...skipped, json({ profile: 'garnet-user' })])).toBe('garnet-user')
+    expect(cli.setting([], ['--profile'], 'profile', skipped)).toBeUndefined()
+  })
+})
+
 describe('outputs file written for a CLI that was stopped', () => {
   test('has the shape cdk writes: outputs by key under the stack name', () => {
     const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'garnet-cdk-')), 'cdk-outputs.json')
@@ -174,7 +207,9 @@ describe('main', () => {
       cloudformation: (config: any) => { seen.config = config; seen.profile = env.AWS_PROFILE; return cfn },
       run: jest.fn(async (..._: any[]) => codes.shift() ?? 1),
       report: jest.fn(async (..._: any[]) => undefined),
-      clean_logs: jest.fn(async (..._: any[]) => ['Log group /aws/rds/proxy/garnet-proxy-rds (could not delete it: AccessDeniedException)'])
+      clean_logs: jest.fn(async (..._: any[]) => ['Log group /aws/rds/proxy/garnet-proxy-rds (could not delete it: AccessDeniedException)']),
+      // No cdk.json of the machine running the tests is read
+      settings_files: [] as string[]
     }
     const cfn = cloudformation(statuses)
     const env: Record<string, string> = {}
@@ -190,6 +225,41 @@ describe('main', () => {
     await cli.main(['destroy', '--all', '--profile', 'garnet-test'], env, deps)
     expect(seen.profile).toBe('garnet-test')
     expect(seen.config).toEqual({ region: REGION })
+  })
+
+  test('a profile in cdk.json is in the environment before the first AWS call, and --profile wins over it', async () => {
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'garnet-cdk-')), 'cdk.json')
+    fs.writeFileSync(file, JSON.stringify({ app: 'x', profile: 'from-cdk-json' }))
+    for (const [argv, expected] of [[['destroy'], 'from-cdk-json'], [['destroy', '--profile', 'from-cli'], 'from-cli']] as const) {
+      const { deps, env, seen } = setup(['CREATE_COMPLETE', 'DELETE_COMPLETE'], [0])
+      await cli.main([...argv], env, { ...deps, settings_files: [file] })
+      expect(seen.profile).toBe(expected)
+    }
+  })
+
+  // cdk said it deleted a stack, and the one in this account is still there: cdk
+  // used other credentials, and the buckets here are a live deployment's
+  test('a stack still there after cdk deleted one is neither cleaned up nor reported', async () => {
+    const { deps, env } = setup(['CREATE_COMPLETE'], [0])
+    await expect(cli.main(['destroy'], env, deps)).resolves.toBe(0)
+    expect(deps.clean_logs).not.toHaveBeenCalled()
+    expect(deps.report).not.toHaveBeenCalled()
+    expect(printed()).toContain(`cdk reports the stack deleted, but Garnet in account ${ACCOUNT} (${REGION}) is CREATE_COMPLETE: ` +
+      'cdk deleted a stack with other credentials than the ones used here. Nothing is cleaned up or reported')
+  })
+
+  test('nor is one it cannot read again, while one read again after failed reads is', async () => {
+    const throttled = aws_error('Throttling', 'Rate exceeded')
+    const unread = setup(['CREATE_COMPLETE', throttled, throttled, throttled, 'DELETE_COMPLETE'] as any, [0])
+    await expect(cli.main(['destroy'], unread.env, { ...unread.deps, wait_ms: 1 })).resolves.toBe(0)
+    expect(unread.deps.clean_logs).not.toHaveBeenCalled()
+    expect(unread.deps.report).not.toHaveBeenCalled()
+    expect(printed()).toContain(`cdk reports the stack deleted, but Garnet could not be read again in account ${ACCOUNT} ` +
+      `(${REGION}) to confirm it. Nothing is cleaned up or reported`)
+    const read = setup(['CREATE_COMPLETE', throttled, throttled, 'DELETE_COMPLETE'] as any, [0])
+    await expect(cli.main(['destroy'], read.env, { ...read.deps, wait_ms: 1 })).resolves.toBe(0)
+    expect(read.deps.clean_logs).toHaveBeenCalledWith(REGION, STACK_ID)
+    expect(read.deps.report).toHaveBeenCalled()
   })
 
   test('destroy runs cdk with --force once, on the stack id, and reports what is left', async () => {

@@ -255,11 +255,14 @@ describe('watchdog with a CLI that hangs', () => {
 
   // cdk makes the folders of --outputs-file (fs.ensureFileSync in cdk-toolkit.js), so a
   // path that works with a CLI that exits on its own works with a stopped one too
-  test('a deploy ended for the CLI writes its outputs file, folders included, and stops the CLI', async () => {
+  test.each([
+    ['--outputs-file=', (file: string) => [`--outputs-file=${file}`]],
+    ['-O', (file: string) => ['-O', file]]
+  ])('a deploy ended for the CLI writes its outputs file (%s), folders included, and stops the CLI', async (_, args) => {
     const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'garnet-cdk-')), 'not', 'made', 'cdk-outputs.json')
     const cfn = { send: async () => ({ Stacks: [{ StackStatus: 'UPDATE_COMPLETE', LastUpdatedTime: new Date().toISOString(),
       Outputs: [{ OutputKey: 'GarnetEndpoint', OutputValue: 'https://api.example/' }] }] }) }
-    await expect(cli.run_cdk(cfn, 'deploy', [], [`--outputs-file=${file}`], Date.now() - 1000, { id: 'Garnet' }, hung)).resolves.toBe(0)
+    await expect(cli.run_cdk(cfn, 'deploy', [], args(file), Date.now() - 1000, { id: 'Garnet' }, hung)).resolves.toBe(0)
     expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ Garnet: { GarnetEndpoint: 'https://api.example/' } })
     expect(alive(hung_pid())).toBe(false)
   }, 30000)
