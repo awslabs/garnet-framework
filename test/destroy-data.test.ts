@@ -25,7 +25,7 @@ const command = (op: string) => class { op = op; constructor(public input: any) 
 jest.mock('@aws-sdk/client-cloudformation', () => ({
   DescribeStacksCommand: command('DescribeStacks'),
   CloudFormationClient: class { async send() { if (cfn_failure) throw cfn_failure; return { Stacks: [{ StackStatus: stack_status }] } } }
-}), { virtual: true })
+}))
 
 jest.mock('@aws-sdk/client-s3', () => ({
   ...Object.fromEntries(['HeadBucket', 'ListObjectVersions', 'DeleteObjects', 'DeleteBucket', 'PutBucketLifecycleConfiguration',
@@ -59,7 +59,7 @@ jest.mock('@aws-sdk/client-s3', () => ({
       return {}
     }
   }
-}), { virtual: true })
+}))
 
 jest.mock('@aws-sdk/client-athena', () => ({
   ...Object.fromEntries(['CreateWorkGroup', 'UpdateWorkGroup', 'DeleteWorkGroup'].map(op => [`${op}Command`, command(op)])),
@@ -70,12 +70,12 @@ jest.mock('@aws-sdk/client-athena', () => ({
       return {}
     }
   }
-}), { virtual: true })
+}))
 
 jest.mock('@aws-sdk/client-glue', () => ({
   ...Object.fromEntries(['CreateDatabase', 'GetDatabase', 'DeleteDatabase'].map(op => [`${op}Command`, command(op)])),
   GlueClient: class { async send({ op }: any) { glue_calls.push(op); return {} } }
-}), { virtual: true })
+}))
 
 const LAKE = 'garnet-datalake-us-east-1-111111111111'
 const ATHENA = `${LAKE}-athena-results`

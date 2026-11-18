@@ -17,7 +17,7 @@ const command = (op: string) => class { op = op; constructor(public input: any) 
 jest.mock('@aws-sdk/client-cloudformation', () => ({
   DescribeStacksCommand: command('DescribeStacks'),
   CloudFormationClient: class { async send() { return { Stacks: [{ StackStatus: stack_status }] } } }
-}), { virtual: true })
+}))
 
 jest.mock('@aws-sdk/client-ec2', () => ({
   DescribeNetworkInterfacesCommand: command('Describe'),

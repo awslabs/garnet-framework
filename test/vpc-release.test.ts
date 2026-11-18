@@ -24,7 +24,7 @@ jest.mock('@aws-sdk/client-cloudformation', () => ({
   DescribeStacksCommand: command('DescribeStacks'),
   DescribeStackEventsCommand: command('DescribeStackEvents'),
   CloudFormationClient: class { async send() { return { Stacks: [{ StackStatus: stack_status }] } } }
-}), { virtual: true })
+}))
 
 jest.mock('@aws-sdk/client-lambda', () => ({
   ...Object.fromEntries(['ListFunctions', 'ListTags', 'UpdateFunctionConfiguration', 'GetFunctionConfiguration'].map(op => [`${op}Command`, command(op)])),

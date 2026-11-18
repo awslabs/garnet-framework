@@ -19,7 +19,7 @@ jest.mock('@aws-sdk/client-s3', () => ({
       throw new Error(`unexpected ${op}`)
     }
   }
-}), { virtual: true })
+}))
 
 const ME = '111111111111'
 const LAKE = `garnet-datalake-us-east-1-${ME}`

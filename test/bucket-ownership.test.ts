@@ -26,7 +26,8 @@ const s3_error = (name: string, status: number) =>
 
 const command = (op: string) => class { op = op; constructor(public input: any) {} }
 
-// The SDK ships in the Lambda runtime, not in the root project, so it is virtual here
+// The S3 client ships in the Lambda runtime, and is a dev dependency of the
+// project too (the destroy report uses it): the mock is not virtual (mocks.test.ts)
 jest.mock('@aws-sdk/client-s3', () => ({
   HeadBucketCommand: command('HeadBucket'),
   CreateBucketCommand: command('CreateBucket'),
@@ -51,7 +52,7 @@ jest.mock('@aws-sdk/client-s3', () => ({
       return {}
     }
   }
-}), { virtual: true })
+}))
 
 const deploy = async () => {
   const create = require('../lib/stacks/garnet-lake/bucket/lambda/bucketCreate/index').handler
@@ -128,12 +129,12 @@ describe('Athena workgroup custom resource', () => {
       CreateWorkGroupCommand: command('CreateWorkGroup'),
       UpdateWorkGroupCommand: command('UpdateWorkGroup'),
       AthenaClient: class { send = athena_send }
-    }), { virtual: true })
+    }))
     jest.doMock('@aws-sdk/client-glue', () => ({
       CreateDatabaseCommand: command('CreateDatabase'),
       GetDatabaseCommand: command('GetDatabase'),
       GlueClient: class { send = glue_send }
-    }), { virtual: true })
+    }))
     return require('../lib/stacks/garnet-lake/athena/lambda/athena/index').handler
   }
 
