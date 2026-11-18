@@ -25,6 +25,17 @@ export interface GarnetScorpioFargateProps {
     delivery_stream: CfnDeliveryStream
 }
 
+/**
+ * How long a task deregistered from a target group of the distributed broker keeps
+ * its connections before ECS stops it: on scale-in, on a deployment and when the
+ * stack is deleted. With the load balancer default of 300 seconds, a service took
+ * 7.6 to 8.5 minutes from deregistration to deletion (measured in us-west-2), and
+ * the concentrated one, set to 30 seconds, 3.2 minutes (ap-northeast-1). A stack
+ * deletion waits for this twice in a row: the services, then the @context server
+ * they depend on
+ */
+const DEREGISTRATION_DELAY = Duration.seconds(30)
+
 export class GarnetScorpioFargate extends Construct {
     public readonly fargate_alb : ApplicationLoadBalancer
     public readonly sg_broker: SecurityGroup
@@ -385,6 +396,7 @@ export class GarnetScorpioFargate extends Construct {
           ],
           priority: 110,
           targetGroupName: "EntityManager",
+          deregistrationDelay: DEREGISTRATION_DELAY,
           healthCheck: {
             path: "/q/health",
             port: "1025",
@@ -402,6 +414,7 @@ export class GarnetScorpioFargate extends Construct {
               ListenerCondition.httpHeader("container", [garnet_nomenclature.garnet_broker_entitymanager])
             ],
             targetGroupName: "EntityManagerTargetGroupQ",
+            deregistrationDelay: DEREGISTRATION_DELAY,
             priority: 480,
             healthCheck: {
               path: "/q/health",
@@ -482,6 +495,7 @@ export class GarnetScorpioFargate extends Construct {
             ])
         ],
         targetGroupName: "QueryManager",
+        deregistrationDelay: DEREGISTRATION_DELAY,
         priority: 100,
         healthCheck: {
             path: "/q/health",
@@ -500,6 +514,7 @@ export class GarnetScorpioFargate extends Construct {
             ]),
         ],
         targetGroupName: "QueryManagerAttr",
+        deregistrationDelay: DEREGISTRATION_DELAY,
         priority: 95,
         healthCheck: {
             path: "/q/health",
@@ -518,6 +533,7 @@ export class GarnetScorpioFargate extends Construct {
             ListenerCondition.httpHeader("container", [garnet_nomenclature.garnet_broker_querymanager]),
             ],
             targetGroupName: "QueryManagerQ",
+            deregistrationDelay: DEREGISTRATION_DELAY,
             priority: 500,
             healthCheck: {
             path: "/q/health",
@@ -599,6 +615,7 @@ export class GarnetScorpioFargate extends Construct {
             ],
             priority: 50,
             targetGroupName: "SubscriptionManager",
+            deregistrationDelay: DEREGISTRATION_DELAY,
             healthCheck: {
             path: "/q/health",
             port: "2026",
@@ -617,6 +634,7 @@ export class GarnetScorpioFargate extends Construct {
             ListenerCondition.httpHeader("container", [garnet_nomenclature.garnet_broker_subscriptionmanager]),
             ],
             targetGroupName: "SubscriptionManagerQ",
+            deregistrationDelay: DEREGISTRATION_DELAY,
             priority: 450,
             healthCheck: {
             path: "/q/health",
@@ -695,6 +713,7 @@ export class GarnetScorpioFargate extends Construct {
             ],
             priority: 30,
             targetGroupName: "HistoryEntityManager",
+            deregistrationDelay: DEREGISTRATION_DELAY,
             healthCheck: {
                 path: "/q/health",
                 port: "1040",
@@ -712,6 +731,7 @@ export class GarnetScorpioFargate extends Construct {
                 ListenerCondition.httpHeader("container", [garnet_nomenclature.garnet_broker_historyentitymanager])
             ],
             targetGroupName: "HistoryEntityManagerQ",
+            deregistrationDelay: DEREGISTRATION_DELAY,
             priority: 470,
             healthCheck: {
                 path: "/q/health",
@@ -788,6 +808,7 @@ export class GarnetScorpioFargate extends Construct {
             ],
             priority: 40,
             targetGroupName: "HistoryQueryManager",
+            deregistrationDelay: DEREGISTRATION_DELAY,
             healthCheck: {
                 path: "/q/health",
                 port: "1041"
@@ -803,6 +824,7 @@ export class GarnetScorpioFargate extends Construct {
                 ListenerCondition.httpHeader("container", [garnet_nomenclature.garnet_broker_historyquerymanager])
             ],
             targetGroupName: "HistoryQueryManagerQ",
+            deregistrationDelay: DEREGISTRATION_DELAY,
             priority: 460,
             healthCheck: {
                 path: "/q/health",
@@ -886,6 +908,7 @@ export class GarnetScorpioFargate extends Construct {
                 ListenerCondition.httpHeader("container", [garnet_nomenclature.garnet_broker_atcontextserver])
             ],
             targetGroupName: "AtContextServerQ",
+            deregistrationDelay: DEREGISTRATION_DELAY,
             priority: 420,
             healthCheck: {
                 path: "/q/health",
@@ -908,6 +931,7 @@ export class GarnetScorpioFargate extends Construct {
             ],
             priority: 111,
             targetGroupName: "AtContextServer",
+            deregistrationDelay: DEREGISTRATION_DELAY,
             healthCheck: {
                 path: "/q/health",
                 port: "2023",
@@ -983,6 +1007,7 @@ export class GarnetScorpioFargate extends Construct {
             ],
             priority: 300,
             targetGroupName: "RegistryManager",
+            deregistrationDelay: DEREGISTRATION_DELAY,
             healthCheck: {
                 path: "/q/health",
                 port: "1030"
@@ -998,6 +1023,7 @@ export class GarnetScorpioFargate extends Construct {
                 ListenerCondition.httpHeader("container", [garnet_nomenclature.garnet_broker_registrymanager])
             ],
             targetGroupName: "RegistryManagerQ",
+            deregistrationDelay: DEREGISTRATION_DELAY,
             priority: 440,
             healthCheck: {
                 path: "/q/health",
@@ -1074,6 +1100,7 @@ export class GarnetScorpioFargate extends Construct {
             ],
             priority: 200,
             targetGroupName: "RegistrySubManager",
+            deregistrationDelay: DEREGISTRATION_DELAY,
             healthCheck: {
                 path: "/q/health",
                 port: "2025"
@@ -1089,6 +1116,7 @@ export class GarnetScorpioFargate extends Construct {
                 ListenerCondition.httpHeader("container", [garnet_nomenclature.garnet_broker_registrysubscriptionmanager]),
             ],
             targetGroupName: "RegistrySubManagerQ",
+            deregistrationDelay: DEREGISTRATION_DELAY,
             priority: 430,
             healthCheck: {
                 path: "/q/health",

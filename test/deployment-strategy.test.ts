@@ -71,6 +71,17 @@ const synth_broker = (architecture: 'concentrated' | 'distributed', strategy: St
 describe('broker deployment strategy', () => {
   afterEach(() => jest.resetModules())
 
+  // A task deregistered from a target group keeps its connections this long before
+  // ECS stops it, on scale-in, on a deployment and when the stack is deleted
+  it.each([['concentrated', 'rolling', 1], ['concentrated', 'bluegreen', 2], ['distributed', 'rolling', 17]] as const)(
+    'every %s (%s) target group drains in 30 seconds, not the 300 second default', (architecture, strategy, count) => {
+      const template = synth_broker(architecture, strategy)
+      template.resourceCountIs('AWS::ElasticLoadBalancingV2::TargetGroup', count)
+      template.allResourcesProperties('AWS::ElasticLoadBalancingV2::TargetGroup', {
+        TargetGroupAttributes: Match.arrayWith([{ Key: 'deregistration_delay.timeout_seconds', Value: '30' }])
+      })
+    })
+
   describe('rolling (default)', () => {
     it('enables the circuit breaker with rollback on the concentrated service', () => {
       const template = synth_broker('concentrated', 'rolling')
