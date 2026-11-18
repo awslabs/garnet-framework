@@ -260,7 +260,8 @@ const report_kept = async (region, account, started, left = [], clients = {}) =>
   for (const bucket of [`garnet-datalake-${region}-${account}`, `garnet-datalake-${region}-${account}-athena-results`]) {
     try {
       const state = await bucket_state(s3, bucket, account)
-      if (state === 'kept') kept.push(`Bucket ${bucket}`)
+      if (state === 'kept') kept.push(`Bucket ${bucket}. To delete it, and everything in it:\n` +
+        `    aws s3 rb s3://${bucket} --force --region ${region}`)
       if (state === 'expiring') kept.push(`Bucket ${bucket}, too large to empty during the destroy. S3 deletes its objects within a few days. Then delete the empty bucket:\n` +
         `    aws s3 rb s3://${bucket} --region ${region}`)
     } catch (e) {
@@ -269,13 +270,15 @@ const report_kept = async (region, account, started, left = [], clients = {}) =>
   }
   try {
     await athena.send(new GetWorkGroupCommand({ WorkGroup: WORKGROUP }))
-    kept.push(`Athena workgroup ${WORKGROUP}`)
+    kept.push(`Athena workgroup ${WORKGROUP}. To delete it, and its saved queries and query history:\n` +
+      `    aws athena delete-work-group --work-group ${WORKGROUP} --recursive-delete-option --region ${region}`)
   } catch (e) {
     if (!/is not found/.test(e.message)) kept.push(`Could not check the Athena workgroup ${WORKGROUP} (${e.name})`)
   }
   try {
     await glue.send(new GetDatabaseCommand({ CatalogId: account, Name: GLUE_DATABASE }))
-    kept.push(`Glue database ${GLUE_DATABASE}`)
+    kept.push(`Glue database ${GLUE_DATABASE}. To delete it, and its tables:\n` +
+      `    aws glue delete-database --name ${GLUE_DATABASE} --region ${region}`)
   } catch (e) {
     if (e.name !== 'EntityNotFoundException') kept.push(`Could not check the Glue database ${GLUE_DATABASE} (${e.name})`)
   }

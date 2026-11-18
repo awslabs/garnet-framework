@@ -321,8 +321,19 @@ describe('what a destroy left in the account', () => {
     const out = printed()
     expect(out).toContain('garnet-snap-20 (1 GiB, taken by this destroy)')
     expect(out).toContain(`aws rds delete-db-cluster-snapshot --region ${REGION} --db-cluster-snapshot-identifier garnet-snap-20`)
-    expect(out).toContain(`  - Bucket ${LAKE}\n  - Bucket ${ATHENA}\n  - Athena workgroup garnet\n  - Glue database garnetdb`)
     expect(out).toContain('This destroy kept the data because destroy_data is false.')
+  })
+
+  // Each item kept comes with the command that deletes it, so the data can be removed
+  // without finding out how (each command run against a kept deployment, ca-central-1)
+  test('each item kept comes with the command that deletes it', async () => {
+    await cli.report_kept(REGION, ACCOUNT, started, [], clients({ buckets: { [LAKE]: 'kept', [ATHENA]: 'kept' }, workgroup: true, database: true }))
+    const out = printed()
+    expect(out).toContain(`  - Bucket ${LAKE}. To delete it, and everything in it:\n    aws s3 rb s3://${LAKE} --force --region ${REGION}\n`)
+    expect(out).toContain(`  - Bucket ${ATHENA}. To delete it, and everything in it:\n    aws s3 rb s3://${ATHENA} --force --region ${REGION}\n`)
+    expect(out).toContain(`  - Athena workgroup garnet. To delete it, and its saved queries and query history:\n` +
+      `    aws athena delete-work-group --work-group garnet --recursive-delete-option --region ${REGION}\n`)
+    expect(out).toContain(`  - Glue database garnetdb. To delete it, and its tables:\n    aws glue delete-database --name garnetdb --region ${REGION}`)
   })
 
   test('destroy_data that ran out of time: S3 is emptying the buckets, nothing about destroy_data being false', async () => {
