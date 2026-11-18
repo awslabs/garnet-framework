@@ -6,6 +6,10 @@
  */
 
 let stack_status: string
+// What DescribeStacks throws, when a test needs it to fail
+let cfn_failure: Error | undefined
+// What DeleteWorkGroup throws, when a test needs it to fail
+let workgroup_failure: Error | undefined
 let buckets: Record<string, string[]>
 let lifecycle: Record<string, any[]>
 let athena_calls: string[]
@@ -20,7 +24,7 @@ const command = (op: string) => class { op = op; constructor(public input: any) 
 
 jest.mock('@aws-sdk/client-cloudformation', () => ({
   DescribeStacksCommand: command('DescribeStacks'),
-  CloudFormationClient: class { async send() { return { Stacks: [{ StackStatus: stack_status }] } } }
+  CloudFormationClient: class { async send() { if (cfn_failure) throw cfn_failure; return { Stacks: [{ StackStatus: stack_status }] } } }
 }), { virtual: true })
 
 jest.mock('@aws-sdk/client-s3', () => ({
@@ -59,7 +63,13 @@ jest.mock('@aws-sdk/client-s3', () => ({
 
 jest.mock('@aws-sdk/client-athena', () => ({
   ...Object.fromEntries(['CreateWorkGroup', 'UpdateWorkGroup', 'DeleteWorkGroup'].map(op => [`${op}Command`, command(op)])),
-  AthenaClient: class { async send({ op }: any) { athena_calls.push(op); return {} } }
+  AthenaClient: class {
+    async send({ op }: any) {
+      athena_calls.push(op)
+      if (op === 'DeleteWorkGroup' && workgroup_failure) throw workgroup_failure
+      return {}
+    }
+  }
 }), { virtual: true })
 
 jest.mock('@aws-sdk/client-glue', () => ({
@@ -94,6 +104,8 @@ beforeEach(() => {
     ACCOUNT_ID: '111111111111', CATALOG_ID: '111111111111', GLUEDB_NAME: 'garnetdb', PURGE_ON_DELETE: 'true' })
   delete process.env.PURGE_DEADLINE_MS
   stack_status = 'DELETE_IN_PROGRESS'
+  cfn_failure = undefined
+  workgroup_failure = undefined
   buckets = { [LAKE]: Array.from({ length: 2500 }, (_, i) => `type=Thing/${i}`), [ATHENA]: ['q1.csv'] }
   lifecycle = {}
   athena_calls = []
@@ -119,6 +131,18 @@ describe('data lake buckets on stack deletion', () => {
       await delete_buckets()
       expect(buckets[LAKE]).toHaveLength(2500)
     })
+
+  // Throttling that outlasts the SDK's retries, as when many resources read the stack at
+  // once. Not knowing that the stack is being deleted, the buckets must not be purged, and
+  // a thrown error would fail the whole stack deletion (DELETE_FAILED): kept, as the Athena
+  // and network interface resources do. The destroy report lists the buckets left
+  test('are kept, and the deletion completes, when the stack status cannot be read', async () => {
+    cfn_failure = Object.assign(new Error('Rate exceeded'), { name: 'Throttling', $metadata: { httpStatusCode: 400 } })
+    await expect(on_event({ RequestType: 'Delete', StackId: 'arn:stack' })).resolves.toMatchObject({ Data: { purge: 'false' } })
+    await delete_buckets()
+    expect(buckets[LAKE]).toHaveLength(2500)
+    expect(buckets[ATHENA]).toHaveLength(1)
+  })
 
   test('are emptied, every version included, and deleted with destroy_data', async () => {
     await delete_buckets()
@@ -225,6 +249,22 @@ describe('Athena workgroup and Glue database on stack deletion', () => {
   })
 
   test('are deleted with destroy_data', async () => {
+    await expect(athena({ RequestType: 'Delete', StackId: 'arn:stack' })).resolves.toBe(true)
+    expect(athena_calls).toEqual(['DeleteWorkGroup'])
+    expect(glue_calls).toEqual(['DeleteDatabase'])
+  })
+
+  test('are kept, and the deletion completes, when the stack status cannot be read', async () => {
+    cfn_failure = Object.assign(new Error('Rate exceeded'), { name: 'Throttling', $metadata: { httpStatusCode: 400 } })
+    await expect(athena({ RequestType: 'Delete', StackId: 'arn:stack' })).resolves.toBe(true)
+    expect([...athena_calls, ...glue_calls]).toEqual([])
+  })
+
+  // Athena answers 200 for a workgroup that is already gone (measured), so this is a
+  // refusal or a failure that outlasted the SDK's retries: the database is a separate
+  // resource and is deleted all the same
+  test('a workgroup that cannot be deleted does not keep the Glue database', async () => {
+    workgroup_failure = Object.assign(new Error('Rate exceeded'), { name: 'ThrottlingException', $metadata: { httpStatusCode: 400 } })
     await expect(athena({ RequestType: 'Delete', StackId: 'arn:stack' })).resolves.toBe(true)
     expect(athena_calls).toEqual(['DeleteWorkGroup'])
     expect(glue_calls).toEqual(['DeleteDatabase'])
