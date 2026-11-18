@@ -63,14 +63,25 @@ runs:
       shell: bash
       run: |
         # The wrapper ends the job from the CloudFormation result if cdk stops
-        # responding (aws/aws-cdk-cli#2097), instead of waiting for the job timeout
+        # responding (aws/aws-cdk-cli#2097), instead of waiting for the job timeout.
+        # Anyone who can read the repository can read this log, and cdk prints
+        # the stack outputs, the API token among them: redact-outputs.js hides
+        # it. pipefail keeps the exit status of the deploy, not of the filter
+        set -o pipefail
         node scripts/garnet-cdk.js deploy \
           --require-approval never \
           --outputs-file cdk-outputs.json \
-          --progress events
+          --progress events 2>&1 | node .github/scripts/redact-outputs.js
         # --require-approval never is safe here because the security-relevant
         # review already happened: CI gated the PR and the GitHub Environment
         # gated this job. An interactive prompt would just hang the runner.
+
+    # The token, hidden from the log of the steps that follow, and left out of
+    # the outputs published below. The smoke test reads it from cdk-outputs.json
+    - name: Hide the secret outputs
+      id: redact
+      shell: bash
+      run: node .github/scripts/redact-outputs.js cdk-outputs.json cdk-outputs.public.json
 
     - name: Smoke test
       shell: bash
@@ -78,7 +89,9 @@ runs:
         AWS_REGION: ${{ inputs.aws-region }}
       run: node .github/scripts/smoke-test.js
 
+    # The outputs are published also when the smoke test fails, to diagnose it
     - name: Publish stack outputs
+      if: ${{ !cancelled() && steps.redact.outcome == 'success' }}
       shell: bash
       run: |
         {
@@ -87,18 +100,17 @@ runs:
           echo "| Output | Value |"
           echo "| --- | --- |"
           node -e "
-            const o = require('./cdk-outputs.json');
-            const stack = o.Garnet || {};
-            const redact = k => /Token|Secret/i.test(k);
-            for (const [k, v] of Object.entries(stack)) {
-              console.log('| ' + k + ' | ' + (redact(k) ? '(redacted)' : String(v)) + ' |');
+            const o = require('./cdk-outputs.public.json');
+            for (const [k, v] of Object.entries(o.Garnet || {})) {
+              console.log('| ' + k + ' | ' + String(v) + ' |');
             }
           "
         } >> "$GITHUB_STEP_SUMMARY"
 
     - name: Upload deployment outputs
+      if: ${{ !cancelled() && steps.redact.outcome == 'success' }}
       uses: actions/upload-artifact@v5
       with:
         name: cdk-outputs-${{ inputs.architecture }}-${{ github.run_id }}
-        path: cdk-outputs.json
+        path: cdk-outputs.public.json
         retention-days: 30
