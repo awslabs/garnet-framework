@@ -63,7 +63,7 @@ jest.mock('@aws-sdk/client-athena', () => ({
 }), { virtual: true })
 
 jest.mock('@aws-sdk/client-glue', () => ({
-  ...Object.fromEntries(['CreateDatabase', 'DeleteDatabase'].map(op => [`${op}Command`, command(op)])),
+  ...Object.fromEntries(['CreateDatabase', 'GetDatabase', 'DeleteDatabase'].map(op => [`${op}Command`, command(op)])),
   GlueClient: class { async send({ op }: any) { glue_calls.push(op); return {} } }
 }), { virtual: true })
 
@@ -264,6 +264,17 @@ describe('destroy_data in the synthesized template', () => {
     const resources = synth(false)
     expect(cluster(resources).DeletionPolicy).toBe('Snapshot')
     expect(actions(resources).filter((a: string) => /^s3:Delete|athena:DeleteWorkGroup|glue:Delete/.test(a))).toEqual([])
+  })
+
+  // The Athena function looks the database up when Glue refuses its create: without
+  // the permission the lookup fails, and the deployment with it
+  test.each([false, true])('the Athena function may look up the Glue database it creates (destroy_data %s)', (destroy_data) => {
+    const resources = synth(destroy_data)
+    const statements = Object.values(resources).filter(r => r.Type === 'AWS::IAM::Policy')
+      .flatMap(r => r.Properties.PolicyDocument.Statement)
+    const lookup = statements.find((s: any) => ([] as string[]).concat(s.Action).includes('glue:GetDatabase'))
+    expect(lookup).toBeDefined()
+    expect(JSON.stringify(lookup.Resource)).toContain(':database/garnetdb')
   })
 
   test('with destroy_data, Aurora is deleted without a snapshot and the purge can run', () => {

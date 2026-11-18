@@ -131,6 +131,7 @@ describe('Athena workgroup custom resource', () => {
     }), { virtual: true })
     jest.doMock('@aws-sdk/client-glue', () => ({
       CreateDatabaseCommand: command('CreateDatabase'),
+      GetDatabaseCommand: command('GetDatabase'),
       GlueClient: class { send = glue_send }
     }), { virtual: true })
     return require('../lib/stacks/garnet-lake/athena/lambda/athena/index').handler
@@ -166,6 +167,36 @@ describe('Athena workgroup custom resource', () => {
     athena_send.mockRejectedValueOnce(new Error('You do not seem to have access to the S3 location of your query results'))
     await expect(load()({ RequestType: 'Create' })).rejects.toThrow('access to the S3 location')
     expect(ops()).toEqual(['CreateWorkGroup'])
+  })
+
+  // Glue answers the create of a database that exists with HTTP 400 AlreadyExistsException,
+  // and the lookup of one that does not with HTTP 400 EntityNotFoundException (measured)
+  const glue_error = (name: string, status: number) => Object.assign(new Error(name), { name, $metadata: { httpStatusCode: status } })
+  const glue_ops = () => glue_send.mock.calls.map(([c]) => c.op)
+
+  test('reuses the Glue database of an earlier deployment', async () => {
+    athena_send.mockResolvedValue({})
+    glue_send.mockRejectedValueOnce(glue_error('AlreadyExistsException', 400))
+    await expect(load()({ RequestType: 'Update' })).resolves.toBe(true)
+    expect(glue_ops()).toEqual(['CreateDatabase'])
+  })
+
+  // Reported as a success, the deployment would complete without the database the
+  // lake's queries need, and every later deployment would hide it the same way
+  test.each([['AccessDeniedException', 400], ['InternalServiceException', 500]])(
+    'fails the deployment when Glue does not create the database (%s)', async (name, status) => {
+      athena_send.mockResolvedValue({})
+      glue_send.mockRejectedValueOnce(glue_error(name, status)).mockRejectedValueOnce(glue_error('EntityNotFoundException', 400))
+      await expect(load()({ RequestType: 'Create' })).rejects.toMatchObject({ name })
+      expect(glue_ops()).toEqual(['CreateDatabase', 'GetDatabase'])
+    })
+
+  // Lake Formation may refuse the create of a database the deployment already has
+  test('succeeds when Glue refuses the create of a database that is there', async () => {
+    athena_send.mockResolvedValue({})
+    glue_send.mockRejectedValueOnce(glue_error('AccessDeniedException', 400)).mockResolvedValueOnce({ Database: { Name: 'garnetdb' } })
+    await expect(load()({ RequestType: 'Update' })).resolves.toBe(true)
+    expect(glue_ops()).toEqual(['CreateDatabase', 'GetDatabase'])
   })
 })
 

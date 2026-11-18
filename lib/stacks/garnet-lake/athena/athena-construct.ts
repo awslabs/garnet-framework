@@ -64,6 +64,14 @@ export class GarnetDataLakeAthena extends Construct {
       ],
       resources: ["*"] 
       }))
+  // To tell a refused create from a database that is already there
+  lambda_athena.addToRolePolicy(new PolicyStatement({
+      actions: ["glue:GetDatabase"],
+      resources: [
+          `arn:aws:glue:${Aws.REGION}:${Aws.ACCOUNT_ID}:catalog`,
+          `arn:aws:glue:${Aws.REGION}:${Aws.ACCOUNT_ID}:database/${garnet_constant.gluedbName}`
+      ]
+  }))
   // Lets the delete handler tell a stack deletion from a replacement or rollback
   lambda_athena.addToRolePolicy(new PolicyStatement({
       actions: ["cloudformation:DescribeStacks"],
