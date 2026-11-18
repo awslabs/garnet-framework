@@ -102,8 +102,11 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-  # Stage 4: build the deployable artifact. For CDK that is the synthesized
-  # cloud assembly: templates plus Lambda assets, deployable without re-synth.
+  # Stage 4: synthesize the cloud assembly, templates plus Lambda assets, for
+  # each architecture. CD does not deploy this one: it is made from
+  # configuration.ts as committed, in its region, and CD synthesizes again from
+  # the same commit and lockfiles once each environment's region, architecture
+  # and strategy are applied.
   synth:
     name: Synth cloud assembly
     runs-on: ubuntu-latest
@@ -146,8 +149,7 @@ jobs:
           CDK_DEFAULT_REGION: us-east-1
           CDK_DEFAULT_ACCOUNT: '000000000000'
 
-      # Retained so the exact assembly that passed CI is what CD deploys,
-      # rather than a fresh synth that could pick up a different dependency.
+      # Kept to read the templates a change produces; CD does not download it
       - name: Upload cloud assembly
         uses: actions/upload-artifact@v5
         with:

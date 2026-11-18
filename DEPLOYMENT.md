@@ -28,13 +28,20 @@ Two workflows, both defined in [.github/workflows/](.github/workflows/) so the b
 
 The security stage distinguishes dependencies that reach production (the root tree with `--omit=dev`, plus the Lambda layer that ships inside the deployment package) from dev-only tooling. A `jest` advisory does not gate a deploy; it is reported and left non-blocking. An `axios` advisory does gate it.
 
-Synth runs as a matrix over `concentrated` and `distributed` because both are supported configurations. The synthesized cloud assembly is uploaded as an artifact, so CD deploys the exact templates that passed rather than re-synthesizing and possibly resolving a different dependency.
+Synth runs as a matrix over `concentrated` and `distributed` because both are supported configurations. The synthesized cloud assembly is uploaded as an artifact, kept 14 days, to read the templates a change produces. CD does not deploy it: CI synthesizes `configuration.ts` as committed, in the region set there, while each environment deploys with its own region, architecture and strategy. CD synthesizes again from the same commit, with the dependencies installed from the same lockfiles (`npm ci`).
 
 **CD** ([cd.yml](.github/workflows/cd.yml)) is continuous *delivery*. A merge to `main` deploys to `dev` automatically. `stage` and `prod` each wait on a GitHub Environment approval, because the broker is stateful and there is one Aurora cluster per environment — a bad release is not free to undo. Use the `workflow_dispatch` trigger to deploy a single environment without walking the whole ladder.
 
 Authentication is OIDC role assumption via `aws-actions/configure-aws-credentials`. Credentials are minted per run and expire with it; there are no long-lived access keys in the repository or in GitHub secrets. See [Setting up the pipeline](#setting-up-the-pipeline).
 
 After every deploy, [smoke-test.js](.github/scripts/smoke-test.js) calls the deployed API. This matters because a green `cdk deploy` only means CloudFormation converged — it does not mean the broker answers NGSI-LD requests. The smoke test checks that the version endpoint reports every broker container healthy, that an entity query traverses API Gateway → VPC link → ALB → broker → Aurora, and that the authorizer rejects a forged token.
+
+Anyone who can read the repository can read the deploy logs, the step summary and the uploaded outputs: for a public repository, or a fork of one, that is anyone signed in to GitHub. They show the API token as `(redacted)` ([redact-outputs.js](.github/scripts/redact-outputs.js)). Read it from the stack:
+
+```bash
+aws cloudformation describe-stacks --stack-name Garnet \
+  --query "Stacks[0].Outputs[?OutputKey=='GarnetApiToken'].OutputValue" --output text
+```
 
 ## Environments
 
@@ -66,8 +73,8 @@ Works with both architectures. This is the only safe choice for a release carryi
 Native ECS blue/green — no CodeDeploy. On deploy:
 
 1. ECS starts a second ("green") task set alongside the running ("blue") one.
-2. Green registers in its own target group, reachable on the **internal test listener** (`deployment_test_listener_port`, default `8080`). Production traffic is still entirely on blue.
-3. When green is healthy, ECS shifts the production listener rule to it.
+2. Green registers in its own target group, and the **internal test listener** (`deployment_test_listener_port`, default `8080`) moves to it. Production traffic is still entirely on blue.
+3. ECS then shifts the production listener rule to green. Garnet configures no lifecycle hook, so nothing holds the release between the two moves: in the two measured releases production followed the test listener 17 and 18 seconds later.
 4. Blue is retained for `deployment_bake_time_minutes` (default 10). During the bake, rolling back is a listener swap rather than a redeploy.
 
 ```
@@ -75,10 +82,12 @@ Native ECS blue/green — no CodeDeploy. On deploy:
 ALB :80   (prod rule)┤
                     └ (after shift) green target group ──► new task set
 
-ALB :8080 (test rule) ─────────► green target group   ← validate before any shift
+ALB :8080 (test rule) ─────────► green target group   ← moves first, seconds before :80
 ```
 
-The test listener is internal to the VPC. To exercise it from CI you need a runner inside the VPC (self-hosted, or a CodeBuild project in the private subnets); otherwise validate it manually from a bastion or via Session Manager before approving the next environment.
+Blue and green are roles, not fixed target groups. Each release registers in whichever of `garnet-broker-blue` and `garnet-broker-green` production is not using, so the production rule forwards to `garnet-broker-blue` after one release and to `garnet-broker-green` after the next.
+
+To test a release on the test listener before it takes production traffic, add an ECS lifecycle hook at the `POST_TEST_TRAFFIC_SHIFT` stage (`addLifecycleHook` on the service in CDK). ECS invokes the hook's Lambda function and shifts production only once it succeeds; the function must finish, or answer `IN_PROGRESS`, within 15 minutes. The test listener is internal to the VPC, so whatever tests it runs inside the VPC: the hook function, a self-hosted runner, or a CodeBuild project in the private subnets.
 
 **Blue/green is rejected for the distributed architecture.** Each of the 8 services there registers in two or three target groups (its own routes plus the shared `/q/*` diagnostics route), and ECS shifts only the target group carrying the alternate-target configuration. The rest would keep pointing at the retired task set, so during a bake `/q/*` would report a different version than the one serving traffic. CDK synthesizes that without complaint, so the construct throws instead. Use rolling; the circuit breaker still gives you automatic rollback.
 
@@ -94,7 +103,7 @@ Consequences:
 
 - For a Scorpio image bump that includes a migration, use **rolling** and accept a short window where both schema versions are in play, or take a maintenance window.
 - Blue/green is appropriate for changes that do not touch the schema: Lambda code, IAM, dashboards, autoscaling and sizing, API configuration.
-- Both task sets also consume the **same** `garnet-scorpiobroker-*` SQS queues. During a bake both pull notifications and temporal writes. That is tolerable because the upserts are idempotent, but it means green is not fully isolated: a bad green build can affect shared state before any HTTP traffic shifts to it. The test listener validates green's API, not its queue side effects.
+- Both task sets also consume the **same** `garnet-scorpiobroker-*` SQS queues. During a bake both pull notifications and temporal writes. That is tolerable because the upserts are idempotent, but it means green is not fully isolated: a bad green build can affect shared state before any HTTP traffic shifts to it. A test on the test listener exercises green's API, not its queue side effects.
 
 Aurora itself is not blue/green. CDK has no managed RDS Blue/Green Deployments support, so an engine version change is applied in place with a brief failover, independent of the ECS strategy.
 
@@ -102,7 +111,9 @@ Aurora itself is not blue/green. CDK has no managed RDS Blue/Green Deployments s
 
 | Situation | What happens / what to do |
 | --- | --- |
-| Tasks fail to start | Circuit breaker rolls the service back automatically |
+| Tasks fail to start, rolling | The circuit breaker rolls the service back, then CloudFormation rolls the stack back. Measured: back to the previous state 27 minutes after the deployment started, with the service on half its tasks for 17 of them |
+| Tasks fail to start, blue/green | Production never moves to the new task set. The circuit breaker rolls the deployment back, then CloudFormation rolls the stack back: 23 minutes measured, every request answered |
+| A resource fails during a deployment | CloudFormation rolls the whole stack back: 28.5 minutes measured for an upgrade from 1.6.0. Aurora keeps a version it was upgraded to |
 | Regression found during the bake (blue/green) | Roll back the ECS deployment; traffic returns to the retained blue task set |
 | Regression found after the bake expired | Re-deploy the previous commit. `main` is the source of truth, so revert the merge and let CD run |
 | Bad Lambda or infrastructure change | Revert the commit; CloudFormation restores the previous state |
@@ -149,9 +160,9 @@ npm run deploy    # cdk deploy --all
 npm run destroy   # cdk destroy --all --force
 ```
 
-Use these rather than `npx cdk deploy` or `npx cdk destroy`. The CDK CLI can wait forever on one AWS call that never answers ([aws/aws-cdk-cli#2097](https://github.com/aws/aws-cdk-cli/issues/2097)), after CloudFormation has finished. The wrapper ([scripts/garnet-cdk.js](scripts/garnet-cdk.js)) watches the CLI: after 5 minutes without output (`GARNET_CDK_SILENCE_SECONDS`) it reads the stack status every 30 seconds, and once CloudFormation reports a final state it stops the CLI and exits with that result. It watches the region in `configuration.ts`, which is where the app deploys, even if `AWS_REGION` says otherwise. A destroy that fails is retried once, after printing why each resource could not be deleted. Extra arguments are passed to cdk, for example `npm run deploy -- --profile dev`.
+Use these rather than `npx cdk deploy` or `npx cdk destroy`. The CDK CLI can wait forever on one AWS call that never answers ([aws/aws-cdk-cli#2097](https://github.com/aws/aws-cdk-cli/issues/2097)), after CloudFormation has finished. The wrapper ([scripts/garnet-cdk.js](scripts/garnet-cdk.js)) watches the CLI: after 5 minutes without output (`GARNET_CDK_SILENCE_SECONDS`) it reads the stack status every 30 seconds, and once CloudFormation reports a final state it stops the CLI and exits with that result, writing the outputs file itself after a deploy (`--outputs-file`, `-O`, or `outputsFile` in `cdk.json`). It watches the region in `configuration.ts`, which is where the app deploys, even if `AWS_REGION` says otherwise. A destroy that fails is retried once, after printing why each resource could not be deleted. Extra arguments are passed to cdk, for example `npm run deploy -- --profile dev`. The wrapper makes its own AWS calls with the profile cdk uses: `--profile`, else `profile` in the project's `cdk.json`, else in `~/.cdk.json`. After a destroy it reads the stack again in that account, and deletes the log groups AWS services left and lists the data kept only if the stack reads as deleted there.
 
-A destroy takes about 30 minutes (32 measured in ca-central-1). Every stack except the broker is gone within 8 minutes; RDS then deletes the proxy, the Aurora writer and the cluster one after another, which is most of the time. What it does with the data depends on `destroy_data`, as deployed:
+`npm run destroy` takes 32 to 36 minutes (four measured, both architectures). Every nested stack except the broker and the network is gone within 9 minutes; RDS then deletes the proxy, the Aurora writer and the cluster one after another, which is most of the time. What it does with the data depends on `destroy_data`, as deployed:
 
 | | `destroy_data: false` (default) | `destroy_data: true` |
 | --- | --- | --- |
@@ -159,7 +170,9 @@ A destroy takes about 30 minutes (32 measured in ca-central-1). Every stack exce
 | Data lake and Athena results buckets | kept | emptied, every object version, and deleted |
 | Athena workgroup `garnet`, Glue database `garnetdb` | kept | deleted |
 
-`destroy_data` takes effect when it is deployed: set it, run `npm run deploy`, then `npm run destroy`. After the destroy, the wrapper lists what was kept, with the command that deletes each item. The data is only deleted when the stack itself is deleted, never when CloudFormation replaces a resource or rolls back an update. A bucket too large to empty within 45 minutes gets a lifecycle rule that expires its contents within a day or two, and the destroy completes.
+`destroy_data` takes effect when it is deployed: set it, run `npm run deploy`, then `npm run destroy`. After the destroy, the wrapper lists what was kept, with the command that deletes each item. The data is only deleted when the stack itself is deleted, never when CloudFormation replaces a resource or rolls back an update; if the stack status cannot be read at that moment, the data is kept and listed. A bucket too large to empty within 45 minutes gets a lifecycle rule that expires its contents within a day or two, and the destroy completes.
+
+A deployment after a destroy that kept the data uses the buckets, the Athena workgroup and the Glue database again, as they are. Aurora starts empty: Garnet does not restore the snapshot.
 
 ## Setting up the pipeline
 
@@ -175,32 +188,49 @@ One-time, per AWS account:
 5. **Create the GitHub Environments** (`dev`, `stage`, `prod`), add the variables from [Environments](#environments), and add required reviewers to `stage` and `prod`. The approval gate is configured on the Environment, not in the workflow.
 6. **Protect `main`**: require the `CI` status check. It aggregates every CI job, so branch protection does not need updating when a job is added.
 
+Do this before the workflows reach `main`, since the first push to `main` runs CD. A job that names an Environment the repository does not have creates it, and, as GitHub documents, "the newly created environment will not have any protection rules or secrets configured": `stage` and `prod` would then deploy without approval, with any secret and variables set for the whole repository. Keep the deploy role's secret and the variables on each Environment, not on the repository, so that a missing Environment stops its deploy at the credentials step.
+
 ## Verification status
 
-Blue/green and the circuit breaker were verified against a live deployment (concentrated architecture, `us-east-1`, Scorpio 6.0.10), not only through synthesis.
+1.7.0 was verified on live deployments, not only through synthesis:
 
-**Blue/green traffic shift.** On a deployment that changes the task definition, ECS starts a second task set and the ALB rules move in two distinct steps:
+| Region | Architecture | Deployed as |
+| --- | --- | --- |
+| `ca-central-1` | concentrated | 1.6.0, upgraded in place, then switched to blue/green |
+| `us-west-2` | distributed | 1.7.0, a new deployment |
+| `ap-northeast-1` | concentrated | 1.7.0, a new deployment |
 
-1. The **test listener rule flips first** — `:8080` points at the new task set while `:80` still serves 100% from the old one. This is the window in which a release can be validated before it takes production traffic.
-2. Once the new set is healthy, the **production rule shifts** to it.
+All three run Scorpio 6.0.10. Through each deployment below an entity was read through the API every 3 to 4 seconds; the request counts are those reads.
 
-Observed on the production listener rule as weighted forward actions, sampled every 25s through a deployment:
+**A failed upgrade from 1.6.0.** With a resource made to fail during the upgrade, CloudFormation rolled the stack back to 1.6.0 in 28.5 minutes, update included. 1 of the 518 requests failed (HTTP 500), during the 2 minutes the Aurora writer restarted for its upgrade, and Aurora stays on 16.11 after the rollback (see the upgrade notes in the [change log](CHANGELOG.md)). The six VPC functions kept their VPC configuration throughout, and no network interface was left behind.
 
-```
-:80 [blue=0 green=100]   :8080 [blue=0   green=100]   deploy=IN_PROGRESS
-:80 [blue=0 green=100]   :8080 [blue=100 green=0]     deploy=IN_PROGRESS   <- test listener flipped
-:80 [blue=100 green=0]   :8080 [blue=100 green=0]     deploy=IN_PROGRESS   <- production shifted
-```
+**The upgrade from 1.6.0**, run next on the rolled-back stack: 15 minutes, and all 282 requests returned 200. Aurora's step was a 32-second no-op, since the failed attempt had already upgraded it. Every live test that failed on 1.6.0 passes on 1.7.0.
 
-**Bake window.** During the bake the service ran **4 tasks for a desired count of 2** — both revisions alive at once, with two active deployments — then returned to 2 when the bake expired, ~10 minutes after the shift, matching `deployment_bake_time_minutes`. This is the behaviour the cost table above prices.
+**Switch to blue/green.** 10 minutes. CloudFormation created the new load balancer and service while the old pair served traffic, moved Garnet's callers to them, then deleted the old pair. The 396 requests recorded all returned 200; 81 seconds went unrecorded, from a fault on the test machine.
 
-**Zero downtime.** 20 consecutive authenticated API requests spanning the shift all returned 200, and an entity written before the deployment was still readable afterwards.
+**Blue/green release** (a task definition change, default settings):
 
-**Circuit breaker.** A deployment pointed at a nonexistent image tag (`CannotPullContainerError`) was rolled back automatically: `ROLLBACK_IN_PROGRESS` ~11 minutes after the deployment started, then `ROLLBACK_SUCCESSFUL`, restoring the previous task definition revision. CloudFormation followed with `UPDATE_ROLLBACK_COMPLETE`. **Production served HTTP 200 at every poll throughout** — the failing task set never received traffic.
+| Time (UTC) | Event |
+| --- | --- |
+| 09:02:01 | ECS starts the deployment |
+| 09:03:07 | 4 tasks running: green next to blue |
+| 09:03:30 | the test listener `:8080` moves to green |
+| 09:03:47 | the production listener `:80` moves to green, 17 seconds later |
+| 09:14:04 | the 10-minute bake ends; 4 tasks ran for a desired count of 2 until then |
+| 09:14:26 | deployment successful, blue draining |
+| 09:17:53 | deployment complete |
 
-**End-to-end ingestion.** An entity sent to the ingestion queue was upserted through Lambda → broker → Aurora and read back through the API with its properties correctly normalized.
+The listener times are those of ECS's `ModifyRule` calls in CloudTrail (`aws cloudtrail lookup-events --lookup-attributes AttributeKey=EventName,AttributeValue=ModifyRule`); the others are the first of the samples, taken about every 22 seconds, to show the change. `npm run deploy` took 17 minutes, and all 314 requests returned 200.
 
-One reporting quirk worth knowing: `describe-services` and `describe-service-deployments` return **no** `strategy` or `bakeTimeInMinutes` field for a blue/green service, even though CloudFormation submitted `Strategy: BLUE_GREEN` and the behaviour above is unambiguously blue/green. Do not use those fields to confirm the strategy is active — check for the weighted forward action on the production listener rule, or for both revisions running during a deployment.
+**Blue/green release whose image does not exist.** Green's tasks failed to start three times, and the circuit breaker rolled the deployment back 17 minutes after it started. Neither listener moved and blue kept its 2 tasks: all 447 requests returned 200. CloudFormation then rolled the stack back, 23 minutes after the update began. Its update of the service back to the previous task definition took 38 seconds and started no second deployment.
+
+**Rolling release whose image does not exist** (`us-west-2`, the query manager service). The circuit breaker rolled the service back after three failed starts, and the stack was back to its previous state 27 minutes after the deployment started. All 448 requests returned 200, but the service ran on 1 of its 2 tasks for 17 minutes (see [Known limitations](#known-limitations)).
+
+**The released code, deployed last in each region.** The functional, IoT, private subscription and ingestion dead letter queue tests pass, the deployed functions carry the final fixes, and the checks found no failed resource, detached network interface or alarm left under its old name.
+
+**Destroys.** `npm run destroy` took 34 minutes in `ca-central-1`; 36, then 32 in `ap-northeast-1`, the second after a deployment over the data the first kept; and 36 in `us-west-2` (distributed, `destroy_data: true`), down from 47 before the deregistration delay of the distributed services was reduced. The 47-minute destroy also emptied the data lake buckets of 1,924 objects and deleted them. Each destroy that kept the data listed it, and the commands it printed deleted it. After each destroy no other Garnet resource was left: no function, network interface, security group, log group, queue or alarm. The IoT event configuration stays as Garnet set it (see [Known limitations](#known-limitations)).
+
+**Checking the strategy from the CLI.** AWS CLI versions whose ECS model predates blue/green leave `strategy` and `bakeTimeInMinutes` out of `describe-services` output. Version 2.27.45 shows neither, while the response it received (visible with `--debug`) holds `"strategy":"BLUE_GREEN"` and `"bakeTimeInMinutes":10`. Update the CLI before relying on those fields, or check for the weighted forward action on the production listener rule.
 
 ## Known limitations
 
@@ -208,8 +238,10 @@ Verified constraints, not speculation:
 
 - **Blue/green is concentrated-only.** Explained above; enforced with a clear error.
 - **Blue/green is unsafe for schema-changing releases.** Shared Aurora cluster.
-- **Switching strategy changes resource topology.** The rolling path uses `ApplicationLoadBalancedFargateService`; blue/green builds the ALB explicitly, because that pattern does not accept a deployment strategy and attaches its target group as the listener default action rather than as a rule. Flipping the strategy on an existing stack replaces the load balancer and the ECS service, so the broker gets a new internal DNS name. The two paths use different physical names (`garnet-broker-alb-concentrated` and `garnet-broker-all-in-one-service` for rolling, `garnet-broker-alb-bluegreen` and `garnet-broker-all-in-one-bluegreen-service` for blue/green), so CloudFormation creates the new pair while the old one still serves traffic and removes the old pair afterwards. A switch from rolling to blue/green on a live stack took 13 minutes, and 131 authenticated API requests sent every 5 seconds during it all returned 200. Plan it like an architecture change, not a config tweak.
+- **Switching strategy changes resource topology.** The rolling path uses `ApplicationLoadBalancedFargateService`; blue/green builds the ALB explicitly, because that pattern does not accept a deployment strategy and attaches its target group as the listener default action rather than as a rule. Flipping the strategy on an existing stack replaces the load balancer and the ECS service, so the broker gets a new internal DNS name. The two paths use different physical names (`garnet-broker-alb-concentrated` and `garnet-broker-all-in-one-service` for rolling, `garnet-broker-alb-bluegreen` and `garnet-broker-all-in-one-bluegreen-service` for blue/green), so CloudFormation creates the new pair while the old one still serves traffic and removes the old pair afterwards. A switch from rolling to blue/green on a live stack took 10 minutes, and the 396 API requests recorded during it all returned 200. Plan it like an architecture change, not a config tweak.
 - **The blue/green test listener is not reachable from GitHub-hosted runners.** It is internal to the VPC by design, so the pipeline cannot exercise it without a runner inside the VPC.
 - **Whether Scorpio tolerates two versions against one schema concurrently is an upstream property**, not something this framework controls. That assumption underpins the whole broker-tier design. The verification above used one Scorpio version on both task sets, so it does not test two Scorpio versions running concurrently.
-- **A first deployment takes about 45 minutes**, dominated by Aurora, the RDS proxy target group, and the NAT gateway. Subsequent broker-only deployments take roughly 15-20 minutes including the bake.
+- **A first deployment takes 36 to 43 minutes** (36 measured for the concentrated architecture, 43 for the distributed one). About half of it is RDS creating the Aurora writer, the RDS proxy and the proxy's target group, one after another: 22 of the 43 minutes. Subsequent broker-only deployments take roughly 15-20 minutes including the bake (17 measured for a blue/green release).
+- **A failed rolling release runs the service on half its tasks until it is rolled back.** Rolling deployments keep 50% of the desired tasks healthy (`minHealthyPercent: 50`, as in 1.6.0), so ECS stops one of the 2 tasks as soon as the deployment starts. When the new task cannot start, the service runs on 1 task until the circuit breaker rolls it back: 17 minutes measured. Blue/green keeps all of blue's tasks.
+- **A destroy leaves the AWS IoT event configuration as Garnet set it**, as 1.6.0 did. Garnet turns on the registry events for things, thing groups, group membership, group hierarchy, policies and certificates, for the whole account and region (`aws iot describe-event-configurations`), and a destroy does not turn them off. If nothing else in the account uses them, turn them off with `aws iot update-event-configurations`.
 - **A destroy keeps the data by default.** See [Local development](#local-development) for `destroy_data` and what is kept. The CDKToolkit bootstrap stack is never deleted.
