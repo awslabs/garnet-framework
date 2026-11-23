@@ -1,15 +1,26 @@
-import { Aws, CfnOutput, Duration, Names, RemovalPolicy, Token } from "aws-cdk-lib"
+import { Arn, ArnFormat, Aws, CfnOutput, CustomResource, Duration, Names, RemovalPolicy, Stack, Token } from "aws-cdk-lib"
 import { Parameters } from "../../../../configuration"
 import { SecurityGroup, SubnetType, Vpc, Port } from "aws-cdk-lib/aws-ec2"
-import { AuroraPostgresEngineVersion, CaCertificate, CfnDBProxyEndpoint, ClusterInstance, Credentials, DatabaseCluster, DatabaseClusterEngine, DatabaseProxy, ParameterGroup, ProxyTarget } from "aws-cdk-lib/aws-rds"
+import { AuroraPostgresEngineVersion, CaCertificate, CfnDBCluster, CfnDBProxyEndpoint, ClusterInstance, Credentials, DatabaseCluster, DatabaseClusterEngine, DatabaseProxy, ParameterGroup, ProxyTarget } from "aws-cdk-lib/aws-rds"
 import { Secret } from "aws-cdk-lib/aws-secretsmanager"
+import { Architecture, Code, Function, Runtime } from "aws-cdk-lib/aws-lambda"
+import { LogGroup, RetentionDays } from "aws-cdk-lib/aws-logs"
 
 import { Construct } from "constructs"
 import { deployment_params } from "../../../../architecture"
-import { Role, ServicePrincipal } from "aws-cdk-lib/aws-iam"
+import { PolicyStatement, Role, ServicePrincipal } from "aws-cdk-lib/aws-iam"
 import { garnet_broker, garnet_constant, garnet_nomenclature } from "../../../../constants"
 import { Alarm, TreatMissingData } from "aws-cdk-lib/aws-cloudwatch"
-import { AwsCustomResource, AwsCustomResourcePolicy, PhysicalResourceId } from "aws-cdk-lib/custom-resources"
+import { AwsCustomResource, AwsCustomResourcePolicy, PhysicalResourceId, Provider } from "aws-cdk-lib/custom-resources"
+
+/**
+ * The Aurora PostgreSQL version Garnet deploys: 16.8, the long-term support
+ * minor version of PostgreSQL 16, which AWS supports until the major version's
+ * own end of standard support (28 February 2029). An ordinary minor version is
+ * supported for about 18 months, after which a new deployment that names it
+ * fails: "Cannot find version 16.6 for aurora-postgresql".
+ */
+export const AURORA_VERSION = AuroraPostgresEngineVersion.VER_16_8
 
 export interface GarnetScorpioDatabaseProps {
     vpc: Vpc
@@ -40,7 +51,7 @@ export class GarnetScorpioDatabase extends Construct{
             securityGroupName: garnet_nomenclature.garnet_broker_sg_database
         })
 
-        const engine = DatabaseClusterEngine.auroraPostgres({ version: AuroraPostgresEngineVersion.VER_16_11 })
+        const engine = DatabaseClusterEngine.auroraPostgres({ version: AURORA_VERSION })
 
         // Parameter Group
 
@@ -76,6 +87,51 @@ export class GarnetScorpioDatabase extends Construct{
             // A final snapshot is kept on destroy unless the deployment set destroy_data
             removalPolicy: Parameters.destroy_data === true ? RemovalPolicy.DESTROY : RemovalPolicy.SNAPSHOT
         })
+
+        // The cluster's engine version: AURORA_VERSION, or the cluster's own
+        // when AWS's automatic minor version upgrade (or its owner) has already
+        // moved it past that. RDS refuses a version below the cluster's, which
+        // would fail the update of every such deployment (lambda/engineVersion).
+        // Read when this resource is created, as on the first deployment of this
+        // version over an earlier one, and again whenever the pin changes
+        const engine_version_logs = new LogGroup(this, 'EngineVersionFunctionLogs', {
+            retention: RetentionDays.ONE_MONTH,
+            removalPolicy: RemovalPolicy.DESTROY
+        })
+        const engine_version_function = new Function(this, 'EngineVersionFunction', {
+            functionName: garnet_nomenclature.garnet_utils_engine_version_lambda,
+            description: 'Garnet Utils - Function that gives the Aurora engine version to deploy: the pinned one, or the cluster\'s own when later',
+            runtime: Runtime.NODEJS_24_X,
+            code: Code.fromAsset(`${__dirname}/lambda/engineVersion`),
+            handler: 'index.handler',
+            timeout: Duration.seconds(60),
+            logGroup: engine_version_logs,
+            architecture: Architecture.ARM_64
+        })
+        engine_version_function.node.addDependency(engine_version_logs)
+        engine_version_function.addToRolePolicy(new PolicyStatement({
+            actions: ['rds:DescribeDBClusters'],
+            resources: [Arn.format({ service: 'rds', resource: 'cluster', resourceName: garnet_nomenclature.garnet_db_cluster_id, arnFormat: ArnFormat.COLON_RESOURCE_NAME }, Stack.of(this))]
+        }))
+        const engine_version_provider_logs = new LogGroup(this, 'EngineVersionProviderLogs', {
+            retention: RetentionDays.ONE_MONTH,
+            removalPolicy: RemovalPolicy.DESTROY
+        })
+        const engine_version_provider = new Provider(this, 'EngineVersionProvider', {
+            onEventHandler: engine_version_function,
+            providerFunctionName: garnet_nomenclature.garnet_utils_engine_version_provider,
+            logGroup: engine_version_provider_logs
+        })
+        engine_version_provider.node.addDependency(engine_version_provider_logs)
+        const engine_version = new CustomResource(this, 'EngineVersion', {
+            serviceToken: engine_version_provider.serviceToken,
+            properties: {
+                ClusterIdentifier: garnet_nomenclature.garnet_db_cluster_id,
+                PinnedVersion: AURORA_VERSION.auroraPostgresFullVersion
+            }
+        })
+        const cfn_cluster = cluster.node.defaultChild as CfnDBCluster
+        cfn_cluster.engineVersion = engine_version.getAttString('EngineVersion')
 
         // ROLE FOR PROXY
         const role_proxy = new Role(this, 'RoleRdsProxy', {

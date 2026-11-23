@@ -143,6 +143,8 @@ export const garnet_nomenclature = {
   garnet_utils_bucket_check_lambda: `garnet-utils-bucket-check-lambda`,
   garnet_utils_bucket_provider: `garnet-utils-bucket-provider-lambda`,
   garnet_utils_sqs_notification_provider: `garnet-utils-sqs-notification-provider-lambda`,
+  garnet_utils_engine_version_lambda: `garnet-utils-engine-version-lambda`,
+  garnet_utils_engine_version_provider: `garnet-utils-engine-version-provider-lambda`,
 }
 
 
