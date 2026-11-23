@@ -11,7 +11,7 @@
     "lint:fix": "eslint . --fix",
     "typecheck": "tsc --noEmit",
     "test": "jest",
-    "audit:deploy": "npm audit --omit=dev && npm audit --prefix lib/layers/nodejs",
+    "audit:deploy": "node .github/scripts/audit.js",
     "synth": "cdk synth --quiet",
     "deploy": "node scripts/garnet-cdk.js deploy --all",
     "destroy": "node scripts/garnet-cdk.js destroy --all",

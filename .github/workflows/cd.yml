@@ -4,6 +4,14 @@ name: CD
 # automatically, then stage and prod each wait on a GitHub Environment approval.
 # The broker is stateful and shares one Aurora cluster per environment, so a
 # human decides when a release moves forward.
+#
+# Only in a repository that turns it on, with the repository variable
+# GARNET_CD_ENABLED set to true. Until then every job below is skipped, so that
+# a push to main deploys nothing in a fork, or in a repository whose deploy
+# role, Environments and approvals are not set up yet. It has to be a
+# repository or organization variable: a job's if is evaluated before the job
+# starts, and GitHub makes an Environment's variables available only once a job
+# using it has.
 on:
   push:
     branches: [main]
@@ -41,6 +49,7 @@ jobs:
   # closes the window where main is deployed without ever having been green.
   verify:
     name: Verify
+    if: vars.GARNET_CD_ENABLED == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -59,7 +68,7 @@ jobs:
     name: Deploy dev
     needs: verify
     # workflow_dispatch takes the single-environment path below instead
-    if: github.event_name == 'push'
+    if: vars.GARNET_CD_ENABLED == 'true' && github.event_name == 'push'
     # No approval on dev: it exists to find what unit tests cannot
     environment:
       name: dev
@@ -83,6 +92,9 @@ jobs:
   deploy-stage:
     name: Deploy stage
     needs: deploy-dev
+    # Skipped already when deploy-dev is: checked again, as on every job, so
+    # that no change to needs can make it deploy with CD off
+    if: vars.GARNET_CD_ENABLED == 'true'
     # Approval is configured on the GitHub Environment, not here
     environment:
       name: stage
@@ -105,6 +117,7 @@ jobs:
   deploy-prod:
     name: Deploy prod
     needs: deploy-stage
+    if: vars.GARNET_CD_ENABLED == 'true'
     environment:
       name: prod
     concurrency:
@@ -127,7 +140,7 @@ jobs:
   # does not have to walk the whole ladder.
   deploy-manual:
     name: Deploy ${{ github.event.inputs.environment }} (manual)
-    if: github.event_name == 'workflow_dispatch'
+    if: vars.GARNET_CD_ENABLED == 'true' && github.event_name == 'workflow_dispatch'
     needs: verify
     environment:
       name: ${{ github.event.inputs.environment }}

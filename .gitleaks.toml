@@ -1,0 +1,20 @@
+# The rules of CI's secret scan (.github/workflows/ci.yml), which runs gitleaks
+# 8.30.1 over every commit in the history of the one it checks, merges
+# included: the default rules of gitleaks, and the fake credentials the tests
+# hold on purpose, each allowed by its exact value. Any other value a rule matches, in those tests or
+# anywhere else, is still a finding.
+#
+# A real secret stays in the history once committed, and fails every scan after
+# it: rotate it, then list the fingerprint gitleaks gives for it in
+# .gitleaksignore.
+
+[extend]
+useDefault = true
+
+# test/redact-outputs.test.ts: a JWT whose signature is the text
+# "not-a-signature", which no key can have made
+[[allowlists]]
+description = "The fake API token of test/redact-outputs.test.ts"
+regexes = [
+  '''^eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.eyJzdWIiOiJ1bml0LXRlc3RzIn0\.not-a-signature$''',
+]
