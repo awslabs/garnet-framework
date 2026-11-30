@@ -12,8 +12,7 @@ export const Parameters = {
      * Choose between Concentrated (single container) or Distributed (microservices) architecture.
      * You can fine-tune the deployment parameters in architecture.ts
      * - Concentrated: All services in one container, suitable for development and testing
-     * - Distributed: 8 specialized m
-     * icroservices, recommended for production deployments
+     * - Distributed: 8 specialized microservices, recommended for production deployments
     */
     architecture: ARCHITECTURE.Concentrated,
 
@@ -21,10 +20,12 @@ export const Parameters = {
      * How the broker services are rolled out.
      * - Rolling (default): tasks are replaced in place. A failing deployment is
      *   detected by the circuit breaker and rolled back automatically.
-     * - BlueGreen: a second task set is started alongside the current one. You can
-     *   validate it on the test listener (see deployment_test_listener_port) before
-     *   any production traffic moves, then traffic shifts and the old task set is
-     *   kept for deployment_bake_time_minutes so rollback is near-instant.
+     * - BlueGreen (Concentrated architecture only): a second task set is started
+     *   alongside the current one, the test listener (see deployment_test_listener_port)
+     *   moves to it, then production traffic shifts and the old task set is kept for
+     *   deployment_bake_time_minutes so rollback is near-instant. Production follows
+     *   the test listener within seconds: to test a release there first, add an ECS
+     *   lifecycle hook (see DEPLOYMENT.md).
      *
      * IMPORTANT: both task sets share a single Aurora cluster. Use Rolling for any
      * Scorpio release that carries a database schema migration, because rolling back
@@ -41,8 +42,8 @@ export const Parameters = {
     deployment_bake_time_minutes: 10,
 
     /**
-     * Port on the internal ALB that routes to the new task set before traffic shifts,
-     * so it can be validated in place. Blue/green only, never internet facing.
+     * Port on the internal ALB that routes to the new task set before production
+     * traffic shifts. Blue/green only, never internet facing.
      */
     deployment_test_listener_port: 8080,
 
