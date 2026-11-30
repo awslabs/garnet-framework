@@ -22,9 +22,9 @@ inputs:
 
 runs:
   using: composite
+  # On the repository as the job checked it out: the runner finds this action
+  # in that checkout, so the job has made it before this runs
   steps:
-    - uses: actions/checkout@v6
-
     - uses: actions/setup-node@v6
       with:
         node-version: ${{ inputs.node-version }}

@@ -80,6 +80,9 @@ jobs:
       id-token: write   # required to mint the OIDC token
       contents: read
     steps:
+      # The runner reads ./.github/actions/deploy from this job's workspace,
+      # empty until a checkout: the checkout of verify is on another runner
+      - uses: actions/checkout@v6
       - uses: ./.github/actions/deploy
         # Repo/environment configuration, not secrets in the code
         with:
@@ -106,6 +109,7 @@ jobs:
       id-token: write
       contents: read
     steps:
+      - uses: actions/checkout@v6
       - uses: ./.github/actions/deploy
         with:
           aws-role-arn: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
@@ -128,6 +132,7 @@ jobs:
       id-token: write
       contents: read
     steps:
+      - uses: actions/checkout@v6
       - uses: ./.github/actions/deploy
         with:
           aws-role-arn: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
@@ -152,6 +157,7 @@ jobs:
       id-token: write
       contents: read
     steps:
+      - uses: actions/checkout@v6
       - uses: ./.github/actions/deploy
         with:
           aws-role-arn: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}

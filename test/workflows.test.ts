@@ -120,6 +120,26 @@ describe('CD', () => {
   })
 })
 
+describe('the actions of the repository', () => {
+  // The runner reads an action named by a path, ./.github/actions/deploy, from
+  // the workspace of the job, which is empty when the job starts: a checkout in
+  // another job, or inside the action itself, comes too late to find it
+  test('a job checks out the repository before it runs one', () => {
+    const local: string[] = []
+    for (const workflow of ['ci.yml', 'cd.yml']) {
+      for (const block of jobs(read('.github', 'workflows', workflow))) {
+        const uses = steps(block).map(step => /^ {6}- uses: (\S+)/.exec(step[0])?.[1])
+        const first_local = uses.findIndex(action => action?.startsWith('./'))
+        if (first_local === -1) continue
+        local.push(`${workflow} ${block.name}`)
+        expect({ job: `${workflow} ${block.name}`, before: uses.slice(0, first_local) })
+          .toEqual({ job: `${workflow} ${block.name}`, before: expect.arrayContaining([expect.stringMatching(/^actions\/checkout@/)]) })
+      }
+    }
+    expect(local).toEqual(['cd.yml deploy-dev', 'cd.yml deploy-stage', 'cd.yml deploy-prod', 'cd.yml deploy-manual'])
+  })
+})
+
 describe('the secret scan', () => {
   test('it reads every commit, with bash and pipefail, and pins gitleaks 8.30.1 by its SHA-256', () => {
     const { checkout, shell, env } = security()
