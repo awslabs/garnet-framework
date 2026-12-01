@@ -9,9 +9,9 @@
  * npm audit fails on any advisory, and cannot set one aside. This reads its
  * report and fails on every advisory but those ALLOWED names, each in one tree,
  * for one package, at one path, and says which allowed advisory npm no longer
- * reports, so that its exception can go. A report it cannot read fails it too,
- * and so does an npm audit that gives none: a registry that does not answer
- * does not pass for a clean audit.
+ * reports, so that its exception can go. None is allowed today. A report it
+ * cannot read fails it too, and so does an npm audit that gives none: a
+ * registry that does not answer does not pass for a clean audit.
  */
 
 const { spawnSync } = require('child_process')
@@ -25,20 +25,12 @@ const TREES = [
   { tree: 'layer', label: 'Lambda layer', dir: join(ROOT, 'lib', 'layers', 'nodejs'), args: [] }
 ]
 
-// The advisories allowed. aws-cdk-lib bundles its own brace-expansion and
-// minimatch (5.0.9 and 10.2.5 in aws-cdk-lib 2.266.0), which run when the app is
-// synthesized, on the machine that synthesizes it: none of the assets a
-// synthesis deploys contains either. Each advisory is a denial of service from a
-// crafted glob or brace pattern, and the patterns come from the code being
-// synthesized: whoever can change that code can already run anything there.
-// Remove an entry once npm no longer reports it.
-const BUNDLED = 'node_modules/aws-cdk-lib/node_modules'
-const ALLOWED = [
-  { tree: 'root', id: 'GHSA-q2hr-2g5m-vwhr', package: 'brace-expansion', path: `${BUNDLED}/brace-expansion` },
-  { tree: 'root', id: 'GHSA-qhr7-859c-m2p7', package: 'brace-expansion', path: `${BUNDLED}/brace-expansion` },
-  { tree: 'root', id: 'GHSA-6j4f-fj2g-mc7p', package: 'brace-expansion', path: `${BUNDLED}/brace-expansion` },
-  { tree: 'root', id: 'GHSA-g3hv-75wg-m249', package: 'minimatch', path: `${BUNDLED}/minimatch` }
-]
+// The advisories allowed, each as { tree, id, package, path }: an advisory
+// that cannot be fixed yet, in code that is shown not to be reachable, with the
+// reason next to its entry. Remove an entry once npm no longer reports it.
+// aws-cdk-lib 2.278.0 bundles brace-expansion and minimatch versions that have
+// none of the four advisories allowed for 2.266.0, so the list is empty.
+const ALLOWED = []
 
 /** The GitHub advisory ID in the URL of an advisory, or npm's number for it when the URL holds none */
 const advisory_id = via => (/GHSA(-[0-9a-z]{4}){3}/.exec(String(via.url)) ?? [`npm-${via.source}`])[0]
@@ -79,12 +71,12 @@ const advisories = report => {
  * advisory at its path no more: one also found at another path is refused, and
  * its allowance still describes what npm reports.
  */
-const judge = (found, tree) => {
-  const allowance = a => ALLOWED.find(e => e.tree === tree && e.id === a.id && e.package === a.package &&
+const judge = (found, tree, allowances = ALLOWED) => {
+  const allowance = a => allowances.find(e => e.tree === tree && e.id === a.id && e.package === a.package &&
     a.paths.length > 0 && a.paths.every(path => path === e.path))
   const allowed = found.filter(a => allowance(a) !== undefined)
   const refused = found.filter(a => allowance(a) === undefined)
-  const stale = ALLOWED.filter(e => e.tree === tree && !found.some(a => a.id === e.id && a.package === e.package && a.paths.includes(e.path)))
+  const stale = allowances.filter(e => e.tree === tree && !found.some(a => a.id === e.id && a.package === e.package && a.paths.includes(e.path)))
   return { allowed, refused, stale }
 }
 
