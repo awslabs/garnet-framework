@@ -2,6 +2,20 @@
 
 All notable changes to the Garnet Framework will be documented in this file. 
 
+## [1.7.1] - 2026-12-01
+
+This version fixes bugs and updates the dependencies to fix all known security advisories.
+
+### Bug Fixes
+
+- Fixed the data lake dropping the records it could not read. They are now kept in the data lake bucket under `type=processing-failed/`
+- Fixed the blue/green description in `configuration.ts`: production traffic follows the test listener within seconds, unless an ECS lifecycle hook is added
+
+### Enhancements
+
+- Updated aws-cdk-lib to version 2.278.0 and the AWS CDK CLI to version 2.1149.0
+- Updated the development dependencies to fix all known security advisories
+
 ## [1.7.0] - 2026-11-30
 
 This version improves deployment reliability and safety, fixes bugs, and upgrades the database. Read the upgrade notes before upgrading an existing deployment. Users can raise issues in the GitHub issues section if any problems occur.
